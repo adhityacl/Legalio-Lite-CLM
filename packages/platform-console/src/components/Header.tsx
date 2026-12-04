@@ -7,7 +7,7 @@ import { LANGUAGE_OPTIONS, useLanguage } from '../context/LanguageContext';
 import { useTheme } from '../context/ThemeContext';
 import { useNavigation } from '../context/NavigationContext';
 import { useTenant } from '../context/TenantContext';
-import { NotificationLog, GoogleSheetsConfig } from '@legalio/types';
+import { NotificationLog } from '@legalio/types';
 import { Bell, ChevronDown, Search, LogOut, Menu as MenuIcon, Moon, Sun, UserRound } from 'lucide-react';
 import { Button } from '@legalio/ui-components/button';
 import { Badge } from '@legalio/ui-components/badge';
@@ -25,8 +25,7 @@ import { CommandPaletteTrigger } from '@legalio/ui-components/command-palette';
 import { Tooltip, TooltipBody, TooltipTrigger } from '@legalio/ui-components/tooltip';
 interface HeaderProps {
   notifications: NotificationLog[];
-  googleConfig?: GoogleSheetsConfig;
-  onRefreshData: () => void;
+  onRefreshData: () => void | Promise<void>;
   onNavigateToTab: (tab: string) => void;
   onOpenMobileMenu?: () => void;
 }
@@ -47,15 +46,12 @@ export const Header: React.FC<HeaderProps> = ({ notifications, onNavigateToTab, 
       case 'admin-system-users': return t('admin.tab_users', 'Users');
       case 'admin-system-sessions': return t('admin.tab_sessions', 'Sessions');
       case 'admin-system-organizations': return t('admin.tab_organizations', 'Organizations');
-      case 'admin-system-google': return t('settings.google_auth_title', 'Google Workspace Account Authentication');
-      case 'admin-system-google-drive': return t('settings.penyimpanan_file_dokumen_google_drive', 'Document Backup (Google Drive)');
-      case 'admin-system-google-credentials': return t('google_setup.settings_title', 'Google Cloud Credentials');
-      case 'admin-system-database': return t('sqlite.sqlite_database', 'SQLite Database');
-      case 'admin-system-backups': return t('backup.title', 'Backup & Restore');
+      case 'admin-system-storage': return t('storage.title', 'Storage');
       case 'admin-system-ai': return t('sys.nav_ai', 'AI Model');
       case 'admin-system-mailer': return t('mailer.nav', 'Mailer');
       case 'admin-system-smtp': return t('tb.config_smtp', 'SMTP relay');
       case 'admin-system-ui-texts': return t('tb.config_texts_short', 'UI texts');
+      case 'admin-system-pgreport': return t('pgr.nav', 'PgReport');
       case 'admin-system-reset': return t('sys.nav_reset', 'System reset');
       case 'hierarchy': return t('nav.hierarchy', 'Explore');
       case 'partners': case 'partners-list': return t('nav.partners', 'Mitra Kerja');
@@ -64,10 +60,11 @@ export const Header: React.FC<HeaderProps> = ({ notifications, onNavigateToTab, 
       case 'contracts': return t('nav.contracts', 'Kontrak');
       case 'create-contract': return t('nav.create_contract', 'Dokumen Saya');
       case 'document-approval': return t('nav.document_approval', 'My Approval');
+      case 'obligations': return t('nav.obligations', 'Obligations');
       case 'ios': return t('nav.ios', 'Insertion Order (IO)');
       case 'notifikasi': return t('nav.notifications', 'Notifikasi & Log');
       case 'bulk-import': return t('nav.bulk_import', 'Import Data');
-      case 'settings-organization': case 'settings-access': return t('nav.settings', 'Pengaturan Sistem');
+      case 'settings-organization': case 'settings-access': case 'settings-data': return t('nav.settings', 'Pengaturan Sistem');
       default: return activeTab.startsWith('admin-system-') ? t('nav.system_admin', 'System Admin') : t('nav.dashboard', 'Dashboard');
     }
   })();
@@ -104,7 +101,8 @@ export const Header: React.FC<HeaderProps> = ({ notifications, onNavigateToTab, 
 
         <Menu ids={{ trigger: 'header-language-trigger' }} positioning={{ placement: 'bottom-end', gutter: 8 }}>
           <Tooltip ids={{ trigger: 'header-language-trigger' }}><TooltipTrigger asChild><MenuTrigger asChild>
-            <Button variant="ghost" size="icon-sm" aria-label={t('header.switch_language', 'Pilih bahasa')}>
+            {/* The accessible name starts with the visible text (WCAG 2.5.3 label in name). */}
+            <Button variant="ghost" size="icon-sm" aria-label={`${language}: ${t('header.switch_language', 'Pilih bahasa')}`}>
               {language}
             </Button>
           </MenuTrigger></TooltipTrigger><TooltipBody>{t('header.switch_language', 'Pilih bahasa')}</TooltipBody></Tooltip>
@@ -170,15 +168,16 @@ export const Header: React.FC<HeaderProps> = ({ notifications, onNavigateToTab, 
 
         <Menu ids={{ trigger: 'header-user-trigger' }} positioning={{ placement: 'bottom-end', gutter: 8 }} onSelect={details => {
           if (details.value === 'security') setAccountDialog('security');
-          if (details.value === 'sign-out') logout();
+          if (details.value === 'sign-out') void logout();
         }}>
           <Tooltip ids={{ trigger: 'header-user-trigger' }}><TooltipTrigger asChild><MenuTrigger asChild>
-            <Button variant="ghost" size="sm" className="gap-g8" aria-label={t('header.menu_pengguna', 'Menu Pengguna')}>
-              <Avatar size="sm">
+            {/* No aria-label: the name is the visible text (WCAG 2.5.3), kept for screen readers below the breakpoint where it is visually hidden. */}
+            <Button variant="ghost" size="sm" className="gap-g8">
+              <Avatar size="sm" aria-hidden="true">
                 {identity?.image && <AvatarImage src={identity.image} alt="" />}
                 <AvatarFallback>{user?.name ? user.name.charAt(0).toUpperCase() : <UserRound aria-hidden="true" />}</AvatarFallback>
               </Avatar>
-              <span className="hidden min-w-0 flex-col items-start text-start lg:flex">
+              <span className="sr-only min-w-0 flex-col items-start text-start lg:not-sr-only lg:flex">
                 <Text as="strong" size="sm" truncate>{user?.name || t('admin.generic_user', 'Pengguna')}</Text>
               </span>
               <ChevronDown className="hidden sm:block" aria-hidden="true" />

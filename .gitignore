@@ -44,6 +44,8 @@ kaelyn.db-wal
 kaelyn.db-shm
 SQLITE_STORAGE.md
 data_store.json
+database.json
+drive-backup.json
 backups/
 
 # 4. User Uploads & Documents (SANGAT KRUSIAL: Berisi PDF kontrak, due diligence & lampiran mitra)
@@ -139,20 +141,30 @@ CLAUDE.md
 AGENTS.md
 GEMINI.md
 .migration/
-.dockerignore
 .agents/skills/moduix
 
 # 10. Development-only files: the public repository ships only what is needed
 #     to install, build and run the app. These stay local.
 tests/
 tools/
-docs/
+docs/*
+!docs/RUNBOOK.md
+!docs/ARCHITECTURE-*.md
+!docs/API.md
+!docs/WEBHOOKS.md
+!docs/SSO.md
+!docs/SIGNATURES.md
 playwright*.config.ts
-.github/
 .devcontainer/
 handover.md
 skills-lock.json
-scripts/*
-!scripts/setup-env.mjs
-!scripts/clean-build.mjs
 apps/frontend/src/features/calendar/DocumentCalendar.example.tsx
+HANDOVER_POSTGRESQL_COS.md
+POSTGRES_STORAGE.md
+reports/
+/.github/workflows/deploy.yml
+/scripts/deploy.sh
+/scripts/backup.sh
+/scripts/restore.sh
+/scripts/check-invitation-ui.mjs
+/assets/video/source/

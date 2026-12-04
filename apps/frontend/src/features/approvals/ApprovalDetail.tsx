@@ -1,3 +1,4 @@
+import { downloadFile } from '../../api/assistant';
 import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, Briefcase, Calendar, Check, CheckCircle2, Circle, Download, ExternalLink, FileText, Pencil, X, XCircle } from 'lucide-react';
@@ -19,6 +20,7 @@ import { documentsApi } from '../../lib/documentsApi';
 import { approvalsApi } from './approvalsApi';
 import type { ApprovalDraft } from './ApprovalForm';
 import { LOCALE, PersonAvatar, StatusBadge, categoryLabel, formatDateTime } from './approvalUi';
+import { voidHandler } from '@legalio/shared/voidHandler';
 
 interface Props {
   id: string;
@@ -66,7 +68,7 @@ export const ApprovalDetail: React.FC<Props> = ({ id, onBack, onRevise }) => {
       setComment('');
       showAlert({ title: decision === 'approve' ? t('approval.detail.approved_toast', 'Approval granted') : t('approval.detail.rejected_toast', 'Approval rejected'), variant: 'success' });
       await queryClient.invalidateQueries({ queryKey: ['approval', id] });
-      queryClient.invalidateQueries({ queryKey: ['approvals'] });
+      void queryClient.invalidateQueries({ queryKey: ['approvals'] });
     } catch (err) {
       showAlert({ title: t('approval.detail.decision_failed', 'Decision failed'), description: err instanceof Error ? err.message : String(err), variant: 'destructive' });
     } finally {
@@ -87,9 +89,7 @@ export const ApprovalDetail: React.FC<Props> = ({ id, onBack, onRevise }) => {
         setPreview({ name: doc.name, content: doc.content });
         return;
       }
-      const res = await fetch(approvalsApi.fileUrl(id));
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const url = URL.createObjectURL(await res.blob());
+      const url = URL.createObjectURL(await downloadFile(approvalsApi.fileUrl(id)));
       window.open(url, '_blank', 'noopener');
       setTimeout(() => URL.revokeObjectURL(url), 60_000);
     } catch (err) {
@@ -147,7 +147,7 @@ export const ApprovalDetail: React.FC<Props> = ({ id, onBack, onRevise }) => {
                   {detail.source === 'document' ? t('approval.detail.from_my_documents', 'My Documents') : detail.file_name.split('.').pop()?.toUpperCase()} • {formatBytes(detail.file_size)}
                 </Text>
               </div>
-              <Button variant="outline" size="sm" type="button" onClick={openFile}><ExternalLink className="size-g13" aria-hidden />{t('approval.detail.open', 'Open')}</Button>
+              <Button variant="outline" size="sm" type="button" onClick={voidHandler(openFile)}><ExternalLink className="size-g13" aria-hidden />{t('approval.detail.open', 'Open')}</Button>
             </div>
           </Card>
 
@@ -195,10 +195,10 @@ export const ApprovalDetail: React.FC<Props> = ({ id, onBack, onRevise }) => {
                 placeholder={t('approval.detail.comment_placeholder', 'Add a note for the requester…')} />
             </Field>
             <div className="mt-auto space-y-g8 pt-g13">
-              <Button variant="destructive-outline" className="w-full" type="button" loading={deciding === 'reject'} disabled={Boolean(deciding)} onClick={() => decide('reject')}>
+              <Button variant="destructive-outline" className="w-full" type="button" loading={deciding === 'reject'} disabled={Boolean(deciding)} onClick={() => void decide('reject')}>
                 <X className="size-g16" aria-hidden />{t('approval.detail.reject', 'Reject approval')}
               </Button>
-              <Button className="w-full" type="button" loading={deciding === 'approve'} disabled={Boolean(deciding)} onClick={() => decide('approve')}>
+              <Button className="w-full" type="button" loading={deciding === 'approve'} disabled={Boolean(deciding)} onClick={() => void decide('approve')}>
                 <Check className="size-g16" aria-hidden />{t('approval.detail.approve', 'Approve')}
               </Button>
             </div>

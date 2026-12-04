@@ -1,3 +1,5 @@
+import { templatesApi } from '../../api/templates';
+import { errorMessage as apiErrorMessage } from '../../api/client';
 import DOMPurify from 'dompurify';
 import { useQueryClient } from '@tanstack/react-query';
 import { AlphabeticalSelect } from '../../components/ui/alphabetical-select';
@@ -54,6 +56,7 @@ import {
   CloudAlert,
   CloudCheck,
   CloudOff,
+  ClipboardCheck,
 } from 'lucide-react';
 import { ContentIcon } from '../../components/icons/ContentIcon';
 import { GridDotsIcon } from '../../components/icons/GridDotsIcon';
@@ -65,7 +68,6 @@ import { useAlertToast } from '../../context/AlertToastContext';
 import { useTenant } from '../../context/TenantContext';
 import { useTenantSettings } from '../../context/TenantSettingsContext';
 import { useAuth } from '../../context/AuthContext';
-import { getAuthHeaders } from '../../lib/apiFetch';
 import { CommentAnchor, renderRedlineHtml, stripCommentAnchors } from '../../lib/tiptapCommentMark';
 import { documentsApi, errorMessage, withTransientRetry } from '../../lib/documentsApi';
 import { formatDateTime, type DocumentComment, type DocumentDetail, type DocumentStatus, type DocumentType } from '@legalio/types/documents';
@@ -75,6 +77,11 @@ import { NewDocumentDialog, type NewDocumentChoice } from '../../components/docu
 import { DraftHistoryPanel } from '../../components/documents/DraftHistoryPanel';
 import { DocumentInfoPanel } from '../../components/documents/DocumentInfoPanel';
 import { CommentsPanel } from '../../components/documents/CommentsPanel';
+import { applyPlaybookWording } from '../../lib/playbookInsert';
+import { voidHandler } from '@legalio/shared/voidHandler';
+import type { PlaybookFinding } from '../../api/clauses';
+
+const PlaybookPanel = React.lazy(() => import('../clauses/PlaybookPanel'));
 import { RelativeTime } from '../../components/documents/RelativeTime';
 import {
   buildAgreementHtml,
@@ -411,7 +418,7 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
   const desktopEditor = useMediaQuery('(min-width: 1024px)');
   const [sidebarOpen, setSidebarOpen] = useState(() => window.matchMedia('(min-width: 1024px)').matches);
   useEffect(() => { setSidebarOpen(desktopEditor); }, [desktopEditor]);
-  const [sidebarTab, setSidebarTab] = useState<'fields' | 'partners' | 'templates' | 'contents' | 'history' | 'info' | 'comments'>('fields');
+  const [sidebarTab, setSidebarTab] = useState<'fields' | 'partners' | 'templates' | 'contents' | 'history' | 'info' | 'comments' | 'playbook'>('fields');
   const [highlightFillable, setHighlightFillable] = useState(true);
   const [zoomLevel, setZoomLevel] = useState(100);
   const [pageLayout, setPageLayout] = useState<PageLayout>(DEFAULT_PAGE_LAYOUT);
@@ -563,19 +570,8 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
   const fetchTemplates = async () => {
     try {
       setIsLoadingTemplates(true);
-      const res = await fetch('/api/templates', {
-        headers: getAuthHeaders(),
-      });
-      if (!res.ok) {
-        throw new Error(t('contract_creator.http_error', 'HTTP error {status}', { status: res.status }));
-      }
-      const text = await res.text();
-      if (!text || text.trim().startsWith('<')) {
-        setSavedTemplates([]);
-        return;
-      }
-      const data = JSON.parse(text);
-      setSavedTemplates(Array.isArray(data) ? data : []);
+      const data = await templatesApi.list();
+      setSavedTemplates(Array.isArray(data) ? data as any[] : []);
     } catch (err) {
       console.error('Failed to fetch templates:', err);
     } finally {
@@ -585,7 +581,7 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
   };
 
   useEffect(() => {
-    fetchTemplates();
+    void fetchTemplates();
   }, []);
 
   const handleSaveTemplate = async () => {
@@ -605,34 +601,15 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
       // not every custom field the user has ever defined in this session.
       const usedKeys = new Set(extractSlotKeysFromHtml(content).map((s) => s.key));
       const templateCustomFields = customFields.filter((f) => usedKeys.has(f.key));
-      const res = await fetch('/api/templates', {
-        method: 'POST',
-        headers: {
-          ...getAuthHeaders(),
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          name: newTemplateName.trim(),
-          contentId: content,
-          customFields: templateCustomFields,
-        }),
-      });
-      const text = await res.text();
-      let data: any = {};
       try {
-        data = text && !text.trim().startsWith('<') ? JSON.parse(text) : { error: t('contract_creator.server_error_status', 'Server error (Status {status})', { status: res.status }) };
-      } catch {
-        data = { error: t('contract_creator.gagal_memproses_respon_server', 'Gagal memproses respon server.') };
-      }
-
-      if (res.ok && data.success) {
+        await templatesApi.create({ name: newTemplateName.trim(), contentId: content, customFields: templateCustomFields });
         setNewTemplateName('');
         showAlert({ title: t('contract_creator.msg.template_saved', 'Template kerjasama berhasil disimpan'), variant: 'success' });
-        fetchTemplates();
-      } else {
+        void fetchTemplates();
+      } catch (failure) {
         showAlert({
           title: t('contract_creator.msg.template_save_failed', 'Gagal menyimpan template'),
-          description: data.error || data.message || t('contract_creator.status', 'Status {status}.', { status: res.status }),
+          description: apiErrorMessage(failure, t('contract_creator.gagal_memproses_respon_server', 'Gagal memproses respon server.')),
           variant: 'destructive',
         });
       }
@@ -658,16 +635,13 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
 
     try {
       setIsGeneratingAiTemplate(true);
-      const res = await fetch('/api/templates/ai-generate', {
-        method: 'POST',
-        headers: {
-          ...getAuthHeaders(),
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ docType: aiTemplateDocType, prompt: aiTemplatePrompt.trim() }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.success) {
+      let data: any;
+      try {
+        data = await templatesApi.aiGenerate({ docType: aiTemplateDocType, prompt: aiTemplatePrompt.trim() });
+      } catch (failure) {
+        data = { success: false, error: apiErrorMessage(failure, '') };
+      }
+      if (!data.success) {
         showAlert({
           title: t('contract_creator.ai_template.failed', 'Gagal membuat template'),
           description: data.error || data.message,
@@ -720,25 +694,14 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
       return;
     }
     try {
-      const res = await fetch(`/api/templates/${id}`, {
-        method: 'DELETE',
-        headers: getAuthHeaders(),
-      });
-      const text = await res.text();
-      let data: any = {};
       try {
-        data = text && !text.trim().startsWith('<') ? JSON.parse(text) : { error: t('contract_creator.server_error_status', 'Server error (Status {status})', { status: res.status }) };
-      } catch {
-        data = { error: t('contract_creator.gagal_memproses_respon_server', 'Gagal memproses respon server.') };
-      }
-
-      if (res.ok && data.success) {
+        await templatesApi.remove(id);
         showAlert({ title: t('contract_creator.msg.template_deleted', 'Template kerjasama berhasil dihapus'), variant: 'success' });
-        fetchTemplates();
-      } else {
+        void fetchTemplates();
+      } catch (failure) {
         showAlert({
           title: t('contract_creator.msg.template_delete_failed', 'Gagal menghapus template'),
-          description: data.error || data.message || t('contract_creator.status', 'Status {status}.', { status: res.status }),
+          description: apiErrorMessage(failure, t('contract_creator.gagal_memproses_respon_server', 'Gagal memproses respon server.')),
           variant: 'destructive',
         });
       }
@@ -788,6 +751,7 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
     content: '',
     // The ribbon follows the caret in the header or footer.
     shouldRerenderOnTransaction: true,
+    editorProps: { attributes: { role: 'textbox', 'aria-multiline': 'true', 'aria-label': kind === 'header' ? t('editor.header_label', 'Page header content') : t('editor.footer_label', 'Page footer content') } },
     onUpdate: ({ editor: instance }) => setPageLayout((layout) => ({ ...layout, [kind]: instance.getHTML() })),
   });
   const headerEditor = useHeaderFooterEditor('header');
@@ -820,6 +784,8 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
       }, 300);
     },
     editorProps: {
+      // The editing surface is a textbox; it needs an accessible name for screen readers (and axe).
+      attributes: { role: 'textbox', 'aria-label': t('editor.document_label', 'Document content'), 'aria-multiline': 'true' },
       handleClick: (_view, _pos, event) => {
         if ((event.target as HTMLElement | null)?.closest?.('[data-comment-id]')) {
           setSidebarOpen(true);
@@ -1136,7 +1102,7 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
 
   /** Serialized so autosave, manual save and leave-page saves never overlap. Resolves to the document id. */
   const saveNow = async (kind: 'auto' | 'manual', keepalive = false): Promise<string | null> => {
-    if (inFlightSaveRef.current) await inFlightSaveRef.current;
+    if (inFlightSaveRef.current !== null) await inFlightSaveRef.current;
     const pending = performSave(kind, keepalive);
     inFlightSaveRef.current = pending;
     try {
@@ -1328,6 +1294,14 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
     updateStats();
   };
 
+  // Playbook check: put the library's wording into the document (over the quoted sentence, else at the cursor).
+  const insertPlaybookWording = (finding: PlaybookFinding) => {
+    if (!editor || editor.isDestroyed || !finding.suggested_text) return;
+    const outcome = applyPlaybookWording(editor, finding.suggested_text, finding.quote);
+    updateStats();
+    showAlert({ title: outcome === 'replaced' ? t('playbook.replaced', 'Sentence replaced with the library wording') : t('playbook.inserted', 'Wording inserted at the cursor'), variant: 'success' });
+  };
+
   // Apply registered partner into fields & editor
   const handleApplyPartner = (partner: Partner) => {
     setSelectedPartnerId(partner.partner_id);
@@ -1512,6 +1486,7 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
     { id: 'history', label: t('documents.tab.history', 'Riwayat'), icon: History },
     { id: 'info', label: t('documents.tab.info', 'Info'), icon: Info },
     { id: 'comments', label: t('documents.tab.comments', 'Komentar'), icon: MessageSquare },
+    { id: 'playbook', label: t('playbook.tab', 'Playbook'), icon: ClipboardCheck },
   ] as const;
   const activeSidebarTab = sidebarTabs.find((tab) => tab.id === sidebarTab) ?? sidebarTabs[0];
 
@@ -1552,7 +1527,7 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
       className={`flex flex-col overflow-hidden text-foreground select-text ${screen === 'explorer' ? 'w-full' : isFullscreen ? 'fixed inset-0 z-50 h-screen bg-background' : 'h-screen max-h-screen bg-muted'}`}
     >
       {screen === 'explorer' && (
-        <DocumentExplorer canEdit={canEdit} canDelete={canEdit} onOpen={openDocument} onCreate={() => setShowNewDocumentDialog(true)} />
+        <DocumentExplorer canEdit={canEdit} canDelete={canEdit} onOpen={voidHandler(openDocument)} onCreate={() => setShowNewDocumentDialog(true)} />
       )}
       {showNewDocumentDialog && (
         <NewDocumentDialog onSelect={startNewDocument} onClose={() => setShowNewDocumentDialog(false)} />
@@ -1569,7 +1544,7 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
         <div className="flex items-center gap-g8 min-w-0 max-w-full">
           <Tooltip><TooltipTrigger asChild><Button variant="secondary" size="icon-sm"
             type="button"
-            onClick={backToExplorer}
+            onClick={voidHandler(backToExplorer)}
             className="shrink-0"
             aria-label={t('documents.action.back', 'Kembali ke daftar dokumen')}
           >
@@ -1623,7 +1598,7 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
           <Tooltip><TooltipTrigger asChild><Button variant="outline" size="icon-md"
             type="button"
             aria-label={t('contract_creator.download_title', 'Download file Word (.docx)')}
-            onClick={handleDownloadIndonesianDocx}
+            onClick={voidHandler(handleDownloadIndonesianDocx)}
             disabled={isDownloadingDocx}
           >
             {isDownloadingDocx ? <Spinner size="sm" decorative /> : <FileDown className="size-g16" aria-hidden="true" />}
@@ -1674,7 +1649,7 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
           editor={headerFooterEditor ?? editor}
           editingHeaderFooter={Boolean(headerFooterEditor)}
           layout={pageLayout}
-          onLayoutChange={changePageLayout}
+          onLayoutChange={voidHandler(changePageLayout)}
           onOpenPageSetup={() => setPageSetupOpen(true)}
           onEditHeaderFooter={(kind) => setHeaderFooterEditing({ kind, page: Math.min(activePage, pageCount - 1) })}
           showRuler={showRuler}
@@ -1691,11 +1666,11 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
           zoom={zoomLevel}
           indent={caretIndent}
           onPreview={setPageLayout}
-          onCommit={changePageLayout}
+          onCommit={voidHandler(changePageLayout)}
           onIndentChange={(indent) => editor?.chain().focus().setParagraphIndent({ left: indent.left || null, right: indent.right || null, first: indent.first || null }).run()}
         />
       )}
-      <PageSetupDialog isOpen={pageSetupOpen} layout={pageLayout} onClose={() => setPageSetupOpen(false)} onApply={changePageLayout} />
+      <PageSetupDialog isOpen={pageSetupOpen} layout={pageLayout} onClose={() => setPageSetupOpen(false)} onApply={voidHandler(changePageLayout)} />
 
       {/* 3. MAIN WORKSPACE CONTAINER */}
       <div className="flex-1 flex overflow-hidden relative">
@@ -1763,7 +1738,7 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
                 </AlertContent>
                 <AlertActions>
                   {canEdit && previewOverride.version !== currentDoc?.current_version && (
-                    <Button variant="ghost" size="sm" onClick={() => restoreVersion(previewOverride.version)}>{t('documents.preview.restore', 'Pulihkan versi ini')}</Button>
+                    <Button variant="ghost" size="sm" onClick={() => void restoreVersion(previewOverride.version)}>{t('documents.preview.restore', 'Pulihkan versi ini')}</Button>
                   )}
                   <Button variant="outline" size="sm" onClick={() => switchViewMode('editor')}>{t('documents.preview.close', 'Tutup pratinjau')}</Button>
                 </AlertActions>
@@ -1860,9 +1835,9 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
                   refreshKey={historyRefreshKey}
                   canEdit={canEdit}
                   viewingVersion={previewOverride?.version ?? null}
-                  onView={(version) => showVersion(version, 'version')}
-                  onCompare={(version) => showVersion(version, 'diff')}
-                  onRestore={restoreVersion}
+                  onView={(version) => void showVersion(version, 'version')}
+                  onCompare={(version) => void showVersion(version, 'diff')}
+                  onRestore={voidHandler(restoreVersion)}
                 />
               )}
 
@@ -1872,7 +1847,7 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
                   organizationName={activeTenant?.name ?? '—'}
                   canEdit={canEdit}
                   canManageFields={canManageFields}
-                  onUpdate={updateDocumentInfo}
+                  onUpdate={voidHandler(updateDocumentInfo)}
                 />
               )}
 
@@ -1883,8 +1858,14 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
                   canEdit={canEdit}
                   ensureSaved={() => saveNow('manual')}
                   onContentChanged={(kind) => void saveNow(kind)}
-                  onExportRedline={handleExportRedline}
+                  onExportRedline={voidHandler(handleExportRedline)}
                 />
+              )}
+
+              {sidebarTab === 'playbook' && (
+                <React.Suspense fallback={<Text size="sm" tone="muted" role="status">{t('common.loading', 'Loading…')}</Text>}>
+                  <PlaybookPanel getText={() => editor?.getText() ?? ''} onInsert={canEdit ? insertPlaybookWording : undefined} />
+                </React.Suspense>
               )}
 
               {/* TAB 1: QUICK FILL FORM (Baris yang harus diisi) */}
@@ -2355,7 +2336,7 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
                         </Field>
                         <Button variant="outline"
                           type="button"
-                          onClick={handleGenerateAiTemplate}
+                          onClick={voidHandler(handleGenerateAiTemplate)}
                           disabled={isGeneratingAiTemplate}
                           className="w-full"
                         >
@@ -2397,7 +2378,7 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
                       </Field>
                       <Button variant="outline"
                         type="button"
-                        onClick={handleSaveTemplate}
+                        onClick={voidHandler(handleSaveTemplate)}
                         disabled={isSavingTemplate}
                         className="w-full"
                       >
@@ -2445,13 +2426,13 @@ export const ContractDocumentEditor: React.FC<ContractCreatorViewProps> = ({
                             <div className="flex items-center gap-g5">
                               <Button variant="ghost" size="sm"
                                 type="button"
-                                onClick={() => handleLoadTemplate(tpl)}
+                                onClick={() => void handleLoadTemplate(tpl)}
                               >
                                 {t('contract_creator.templates.use_button', 'Gunakan')}
                               </Button>
                               <Tooltip><TooltipTrigger asChild><Button variant="ghost" size="icon-sm"
                                 type="button"
-                                onClick={() => handleDeleteTemplate(tpl.id)}
+                                onClick={() => void handleDeleteTemplate(tpl.id)}
                                 className="text-destructive"
                                 aria-label={t('contract_creator.templates.delete_title', 'Hapus Template')}
                               >

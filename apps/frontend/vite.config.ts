@@ -1,14 +1,19 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { defineConfig } from 'vite';
 import viteCompression from 'vite-plugin-compression';
+
+// Not __dirname: the backend loads this file with Vite's "runner" config loader
+// (see apps/backend/src/main.ts), which only provides ESM globals.
+const configDir = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig(() => {
   return {
     // Audit workspaces may symlink node_modules. Keep optimizer output local so
     // another Vite server cannot replace an active editor's dependency chunks.
-    cacheDir: path.resolve(__dirname, '.vite'),
+    cacheDir: path.resolve(configDir, '.vite'),
     plugins: [
       react({ exclude: /(?:^|[/\\])(?:node_modules|\.vite)(?:[/\\]|$)/ }),
       tailwindcss(),
@@ -17,7 +22,7 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': configDir,
       },
     },
     optimizeDeps: {
@@ -32,7 +37,6 @@ export default defineConfig(() => {
     build: {
       outDir: 'dist',
       sourcemap: false,
-      chunkSizeWarningLimit: 800,
     },
 
     server: {
@@ -43,15 +47,8 @@ export default defineConfig(() => {
         // the dev server serving stale modules; polling keeps edits visible.
         usePolling: true,
         interval: 300,
-        // SQLite writes to its -wal/-shm files (and the app rewrites
-        // data_store.json) continuously during normal use — none of that is
-        // source code, so it must never trigger a client page reload.
-        ignored: [
-          '**/*.db',
-          '**/*.db-wal',
-          '**/*.db-shm',
-          '**/data_store.json',
-        ],
+        // Runtime files the backend writes into APP_DATA_DIR (the repository in dev) are not source code.
+        ignored: ['**/database.json', '**/drive-backup.json'],
       },
       // Only used when Vite runs as its own dev server (`npm run
       // dev:frontend`, backend on its own process via `npm run

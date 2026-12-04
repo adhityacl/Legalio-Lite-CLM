@@ -1,3 +1,5 @@
+import { contractsApi } from '../api/contracts';
+import { errorMessage, isAbortError, isApiError } from '../api/client';
 import { AlphabeticalSelect } from './ui/alphabetical-select';
 import { SuggestTagsInput } from './ui/suggest-input';
 import React, { useState, useEffect, useRef } from 'react';
@@ -34,6 +36,7 @@ import { ToggleGroup, ToggleGroupItem } from '@legalio/ui-components/toggle-grou
 import { Text } from '@legalio/ui-components/text';
 import { Tooltip, TooltipBody, TooltipTrigger } from '@legalio/ui-components/tooltip';
 import { NumberInput, NumberInputControl, NumberInputDecrementTrigger, NumberInputIncrementTrigger, NumberInputInput } from '@legalio/ui-components/number-input';
+import { voidHandler } from '@legalio/shared/voidHandler';
 interface ContractModalProps {
   contractToEdit?: Contract | null;
   partners: Partner[];
@@ -64,19 +67,18 @@ export const ContractModal: React.FC<ContractModalProps> = ({
   );
   const [nomorKontrak, setNomorKontrak] = useState(contractToEdit?.contract_number || '');
   const [partnerId, setPartnerId] = useState(contractToEdit?.partner_id || (partners[0]?.partner_id || ''));
-  const [kategoriTags, setKategoriTags] = useState<string[]>(
-    contractToEdit?.cooperation_categories || ['Advertising', 'Content']
-  );
-  const [savedTemplates, setSavedTemplates] = useState<string[]>(() => {
-    const loaded = getSavedCategories();
-    if (contractToEdit?.cooperation_categories && contractToEdit.cooperation_categories.length > 0) {
-      return saveMultipleCategories(contractToEdit.cooperation_categories);
-    }
-    return loaded;
-  });
-  const [tanggalMulai, setTanggalMulai] = useState(contractToEdit?.start_date || '2026-08-01');
-  const [tanggalBerakhir, setTanggalBerakhir] = useState(contractToEdit?.end_date || '2027-07-31');
   const { policy } = useTenantSettings();
+  // The industry pack's partner categories come first in the suggestions, so tags describe the kind of partnership (and the
+  // AI review can tell which industry rules apply) instead of generic labels.
+  const industryCategories = policy.industry.partnerCategories;
+  // No placeholder values: a default category or date would be saved and fed to the AI review as if the user had chosen it.
+  const [kategoriTags, setKategoriTags] = useState<string[]>(contractToEdit?.cooperation_categories || []);
+  const [savedTemplates, setSavedTemplates] = useState<string[]>(() =>
+    contractToEdit?.cooperation_categories?.length
+      ? saveMultipleCategories(contractToEdit.cooperation_categories, industryCategories)
+      : getSavedCategories(industryCategories));
+  const [tanggalMulai, setTanggalMulai] = useState(contractToEdit?.start_date || '');
+  const [tanggalBerakhir, setTanggalBerakhir] = useState(contractToEdit?.end_date || '');
   const tenantCurrency = policy.settings.defaultCurrency;
   const [currency, setCurrency] = useState<string>(contractToEdit?.currency || tenantCurrency);
   const [nilaiKontrak, setNilaiKontrak] = useState<number>(contractToEdit?.contract_value ?? 0);
@@ -92,7 +94,7 @@ export const ContractModal: React.FC<ContractModalProps> = ({
       if (isMounted && res.rate) {
         setHistoricalRate(res.rate);
       }
-    });
+    }).catch(() => undefined);
     return () => { isMounted = false; };
   }, [currency, tanggalMulai]);
 
@@ -114,7 +116,7 @@ export const ContractModal: React.FC<ContractModalProps> = ({
     const vendorName = getVendorName(pId);
     const docTypeStr = jenisDoc === 'Agreement Addendum' ? 'Addendum Agreement' : 'Master Agreement';
     const tagStr = tags.length > 0 ? tags.join('-') : 'Tag';
-    return `${vendorName}_${docTypeStr}_${tagStr}_${tglMulai}`;
+    return [vendorName, docTypeStr, tagStr, tglMulai].filter(Boolean).join('_');
   };
 
   const [isAutoTitle, setIsAutoTitle] = useState(!contractToEdit?.contract_title);
@@ -122,8 +124,8 @@ export const ContractModal: React.FC<ContractModalProps> = ({
     if (contractToEdit?.contract_title) return contractToEdit.contract_title;
     const initialPartnerId = contractToEdit?.partner_id || (partners[0]?.partner_id || '');
     const initialJenis = contractToEdit?.document_type || 'Master Agreement';
-    const initialTags = contractToEdit?.cooperation_categories || ['Advertising', 'Content'];
-    const initialStartDate = contractToEdit?.start_date || '2026-08-01';
+    const initialTags = contractToEdit?.cooperation_categories || [];
+    const initialStartDate = contractToEdit?.start_date || '';
     return generateAutoTitle(initialPartnerId, initialJenis, initialTags, initialStartDate);
   });
 
@@ -219,12 +221,14 @@ export const ContractModal: React.FC<ContractModalProps> = ({
   /** TagsInput change: new categories are remembered as templates; duplicates are ignored case-insensitively. */
   const handleTagsChange = (next: string[]) => {
     const unique = next.map((tag) => tag.trim()).filter((tag, index, all) => tag && all.findIndex((other) => other.toLowerCase() === tag.toLowerCase()) === index);
-    unique.filter((tag) => !kategoriTags.some((existing) => existing.toLowerCase() === tag.toLowerCase())).forEach((tag) => setSavedTemplates(saveCategory(tag)));
+    unique.filter((tag) => !kategoriTags.some((existing) => existing.toLowerCase() === tag.toLowerCase())).forEach((tag) => setSavedTemplates(saveCategory(tag, industryCategories)));
     setKategoriTags(unique);
   };
 
   const [isParsing, setIsParsing] = useState(false);
   const [parseSuccessMsg, setParseSuccessMsg] = useState<string | null>(null);
+  /** Where each auto-filled value came from (quote, page, confidence), when the parser could tell. */
+  const [parseSources, setParseSources] = useState<Record<string, { quote: string; page: number | null; confidence: number | null; verified: boolean | null }>>({});
 
   const handleParseContract = async () => {
     if (!fileData && !rawFileObj) {
@@ -234,45 +238,16 @@ export const ContractModal: React.FC<ContractModalProps> = ({
     setIsParsing(true);
     setError(null);
     setParseSuccessMsg(null);
+    setParseSources({});
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 90000); // 90s timeout
-      
-      let response: Response;
-      if (rawFileObj) {
-        const formData = new FormData();
-        formData.append('file', rawFileObj);
-        response = await fetch('/api/contracts/parse', {
-          method: 'POST',
-          body: formData,
-          signal: controller.signal,
-        });
-      } else {
-        response = await fetch('/api/contracts/parse', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pdfBase64: fileData }),
-          signal: controller.signal,
-        });
-      }
-      clearTimeout(timeoutId);
-      const contentType = response.headers.get('content-type');
-      let result;
-      if (contentType && contentType.includes('application/json')) {
-        result = await response.json();
-      } else {
-        const text = await response.text();
-        throw new Error(text && text.trim().startsWith('<') ? t('contracts.koneksi_ai_server_timeout_atau_sibuk', 'Koneksi AI Server timeout atau sibuk. Silakan coba kembali beberapa saat lagi.') : (text || t('contracts.gagal_memproses_dokumen', 'Gagal memproses dokumen')));
-      }
-      if (!response.ok) {
-        throw new Error(result.error || t('contracts.failed_to_parse', 'Failed to parse'));
-      }
+      const result = await contractsApi.parse(rawFileObj ?? { pdfBase64: fileData }, { timeoutMs: 90_000 });
       if (result.success && result.data) {
         const parsed = result.data;
         if (parsed.document_type) {
           const docType = parsed.document_type.toLowerCase().includes('addendum') ? 'Agreement Addendum' : 'Master Agreement';
           setJenisDokumen(docType as any);
         }
+        if (parsed.provenance && typeof parsed.provenance === 'object') setParseSources(parsed.provenance);
         if (parsed.contract_number) setNomorKontrak(parsed.contract_number);
         if (parsed.start_date) setTanggalMulai(parsed.start_date);
         if (parsed.end_date) setTanggalBerakhir(parsed.end_date);
@@ -334,11 +309,11 @@ export const ContractModal: React.FC<ContractModalProps> = ({
           setTimeout(() => setParseSuccessMsg(null), 6000);
         }
       }
-    } catch (err: any) {
-      if (err?.name === 'AbortError') {
+    } catch (err) {
+      if (isAbortError(err) || (isApiError(err) && err.code === 'TIMEOUT')) {
         setError(t('contracts.parsing_timeout_server_terlalu_lama_merespon', 'Parsing timeout, server terlalu lama merespon. Silakan coba lagi.'));
       } else {
-        setError(err.message || t('contracts.error_parsing_document', 'Error parsing document'));
+        setError(errorMessage(err, t('contracts.koneksi_ai_server_timeout_atau_sibuk', 'Koneksi AI Server timeout atau sibuk. Silakan coba kembali beberapa saat lagi.')));
       }
     } finally {
       setIsParsing(false);
@@ -453,7 +428,7 @@ export const ContractModal: React.FC<ContractModalProps> = ({
       }
 
       if (kategoriTags.length > 0) {
-        saveMultipleCategories(kategoriTags);
+        saveMultipleCategories(kategoriTags, industryCategories);
       }
 
       await onSave({
@@ -496,7 +471,7 @@ export const ContractModal: React.FC<ContractModalProps> = ({
   };
 
   return (
-    <form onSubmit={handleSubmit} className="contract-form w-full min-w-0 space-y-g21" aria-labelledby="contract-form-heading">
+    <form onSubmit={voidHandler(handleSubmit)} className="contract-form w-full min-w-0 space-y-g21" aria-labelledby="contract-form-heading">
       <div className="flex flex-wrap items-center justify-between gap-g13">
         <Heading as="h2" size="md" weight="semibold" id="contract-form-heading">
           {contractToEdit?.contract_id
@@ -719,7 +694,7 @@ export const ContractModal: React.FC<ContractModalProps> = ({
 
             {showEndingFields && <ContractEndingFields step={4} terminated={lifecycleMode === 'terminated'} date={terminationDate} endDate={tanggalBerakhir}
               reason={terminationReason} document={contractToEdit?.termination_document} fileName={terminationFile?.fileName} reading={readingTerminationFile}
-              onDate={setTerminationDate} onReason={setTerminationReason} onFile={handleTerminationFile} />}
+              onDate={setTerminationDate} onReason={setTerminationReason} onFile={voidHandler(handleTerminationFile)} />}
 
             <FormSection step={showEndingFields ? 5 : 4} title={t('contract.form.section_document', 'Contract Document')}>
               <FileUpload className="w-full" accept=".pdf,.doc,.docx" maxFiles={1} maxFileSize={20 * 1024 * 1024}
@@ -736,7 +711,7 @@ export const ContractModal: React.FC<ContractModalProps> = ({
                 <FileUploadHiddenInput />
               </FileUpload>
               {fileData && (
-                <Button variant="secondary" onClick={handleParseContract} loading={isParsing} className="self-start">
+                <Button variant="secondary" onClick={voidHandler(handleParseContract)} loading={isParsing} className="self-start">
                   {isParsing ? t('contracts.parsing', 'Parsing...') : t('contracts.parse_file', 'Parse File')}
                 </Button>
               )}
@@ -744,6 +719,25 @@ export const ContractModal: React.FC<ContractModalProps> = ({
 
             {parseSuccessMsg && (
               <Alert status="success" role="status"><AlertIndicator /><AlertContent><AlertDescription>{parseSuccessMsg}</AlertDescription></AlertContent></Alert>
+            )}
+
+            {Object.keys(parseSources).length > 0 && (
+              <details className="rounded-md border border-border bg-muted/40 p-g13 text-sm" data-testid="parse-sources">
+                <summary className="cursor-pointer font-semibold">{t('contracts.parse_sources', 'Where the auto-filled values came from')}</summary>
+                <ul className="mt-g8 space-y-g8">
+                  {Object.entries(parseSources).map(([field, source]) => (
+                    <li key={field}>
+                      <span className="font-mono text-xs">{t(`contracts.parse_field.${field}`, field)}</span>
+                      <blockquote className="italic">“{source.quote}”</blockquote>
+                      <span className="text-xs text-muted-foreground">
+                        {source.page ? t('obligations.source_page', 'Page {page}', { page: source.page }) : t('suggestions.page_unknown', 'Page unknown')}
+                        {source.confidence != null ? ` · ${t('obligations.confidence', 'Confidence {pct}%', { pct: Math.round(source.confidence * 100) })}` : ''}
+                        {source.verified === false ? ` · ${t('suggestions.quote_missing', 'Quote not found in the document: check it')}` : ''}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </details>
             )}
 
             {error && (

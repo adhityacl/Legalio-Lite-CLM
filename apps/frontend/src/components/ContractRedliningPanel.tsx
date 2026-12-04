@@ -1,3 +1,4 @@
+import { api, errorMessage } from '../api/client';
 import React, { useState } from 'react';
 import { Info, Send } from 'lucide-react';
 import { RedlineAnalysisData } from '@legalio/types';
@@ -7,6 +8,8 @@ import { Card } from '@legalio/ui-components/card';
 import { Heading } from '@legalio/ui-components/heading';
 import { Text } from '@legalio/ui-components/text';
 import { Alert, AlertContent, AlertDescription, AlertIndicator } from '@legalio/ui-components/alert';
+import { Badge, type StatusTone } from '@legalio/ui-components/badge';
+import { voidHandler } from '@legalio/shared/voidHandler';
 
 interface ContractRedliningPanelProps {
   /** AI review endpoint and the current (possibly unsaved) form values it receives. */
@@ -31,6 +34,19 @@ const RISK_TONE: Record<string, string> = {
   CRITICAL: 'text-status-danger',
 };
 
+/** The score is computed from the findings' severities, so each finding shows its own. */
+const SEVERITY_TONE: Record<string, StatusTone> = { LOW: 'neutral', MEDIUM: 'info', HIGH: 'warning', CRITICAL: 'danger' };
+
+const PILLAR_LABELS: Record<string, [string, string]> = {
+  P1: ['redline.pillar_p1', 'Financial & commercial'],
+  P2: ['redline.pillar_p2', 'Liability & IP'],
+  P3: ['redline.pillar_p3', 'Regulation, data & audit'],
+  P4: ['redline.pillar_p4', 'Operations & exit'],
+  P5: ['redline.pillar_p5', 'Drafting & metadata'],
+};
+/** Same bands as the contract score: 0–20, 21–45, 46–70, 71–100 (lower is safer). */
+const pillarFill = (score: number) => (score <= 20 ? 'bg-status-success' : score <= 45 ? 'bg-primary' : score <= 70 ? 'bg-status-warning' : 'bg-status-danger');
+
 /** AI redlining shown beside the contract / service order form; the result is saved together with the record. */
 export const ContractRedliningPanel: React.FC<ContractRedliningPanelProps> = ({ endpoint, body, title, children, labels, renderExtra, canAnalyze, analysis, onAnalysis }) => {
   const { t } = useLanguage();
@@ -41,16 +57,11 @@ export const ContractRedliningPanel: React.FC<ContractRedliningPanelProps> = ({ 
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.analysis) throw new Error(data.error || t('redline.gagal_memproses_analisis_redlining', 'Gagal memproses analisis redlining.'));
+      const data = await api.post<{ analysis?: any; analyzed_at?: string }>(endpoint, body);
+      if (!data?.analysis) throw new Error(t('redline.gagal_memproses_analisis_redlining', 'Gagal memproses analisis redlining.'));
       onAnalysis(data.analysis, data.analyzed_at || new Date().toISOString());
-    } catch (err: any) {
-      setError(err.message || t('redline.terjadi_kesalahan_saat_memproses_analisis', 'Terjadi kesalahan saat memproses analisis.'));
+    } catch (err) {
+      setError(errorMessage(err, t('redline.terjadi_kesalahan_saat_memproses_analisis', 'Terjadi kesalahan saat memproses analisis.')));
     } finally {
       setLoading(false);
     }
@@ -79,7 +90,28 @@ export const ContractRedliningPanel: React.FC<ContractRedliningPanelProps> = ({ 
         </div>
       )}
 
-      <Button type="button" onClick={analyze} loading={loading} disabled={!canAnalyze || loading} className="w-full">
+      {analysis?.pillarBreakdown?.length ? (
+        <div className="flex flex-col gap-g13 rounded-lg border border-border p-g13">
+          <Text as="span" size="xs" weight="semibold" tone="muted">{t('redline.pillar_breakdown', 'Risk by pillar (lower is safer)')}</Text>
+          <ul className="flex flex-col gap-g5">
+            {analysis.pillarBreakdown.map((p) => {
+              const [key, fallback] = PILLAR_LABELS[p.pillar] ?? [p.pillar, p.pillar];
+              return (
+                <li key={p.pillar} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-g8 gap-y-g2"
+                  title={`${p.pillar} · ${t(key, fallback)} · ${t('redline.pillar_weight', 'weight')} ${Math.round(p.weight * 100)}% · ${p.findings} ${t('redline.pillar_findings', 'findings')}`}>
+                  <Text as="span" size="xs" className="truncate">{t(key, fallback)} <span className="text-muted-foreground">· {Math.round(p.weight * 100)}%</span></Text>
+                  <Text as="span" size="xs" weight="semibold" className="tabular-nums">{p.score}</Text>
+                  <span className="col-span-2 h-g5 overflow-hidden rounded-full bg-muted" aria-hidden="true">
+                    <span className={`block h-full rounded-full ${pillarFill(p.score)}`} style={{ width: `${Math.max(p.score > 0 ? 2 : 0, p.score)}%` }} />
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ) : null}
+
+      <Button type="button" onClick={voidHandler(analyze)} loading={loading} disabled={!canAnalyze || loading} className="w-full">
         <Send aria-hidden />
         {analysis ? t('redline.reanalyze', 'Analisis Ulang') : t('redline.analyze', 'Analyze')}
       </Button>
@@ -107,7 +139,12 @@ export const ContractRedliningPanel: React.FC<ContractRedliningPanelProps> = ({ 
                       {String(idx + 1).padStart(2, '0')}
                     </span>
                     <div className="min-w-0 space-y-g8">
-                      <Text size="xs" weight="bold">{clause.clauseTitle}</Text>
+                      <Text size="xs" weight="bold">
+                        {clause.clauseTitle}
+                        {clause.severity && (
+                          <Badge tone={SEVERITY_TONE[clause.severity] ?? 'neutral'} className="ml-g8 align-middle">{t(`redline.severity_${clause.severity.toLowerCase()}`, clause.severity)}</Badge>
+                        )}
+                      </Text>
                       <div className="space-y-g2">
                         <Text size="xs" weight="semibold" className="text-status-danger">{labels?.original ?? t('redline.original_clause', 'Original Clause')}</Text>
                         <Text size="xs" tone="muted" className="leading-relaxed">{clause.originalTextOrIssue}</Text>

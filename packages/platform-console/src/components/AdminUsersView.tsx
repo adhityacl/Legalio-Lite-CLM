@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Loader2, X } from 'lucide-react';
+import { apiRequest } from '@legalio/shared/apiClient';
 import { useLanguage } from '../context/LanguageContext';
 import { useConfirm } from '../context/ConfirmDialogContext';
 import { useAlertToast } from '../context/AlertToastContext';
@@ -20,32 +21,20 @@ import { Alert, AlertActions, AlertContent, AlertDescription, AlertIndicator } f
 import { Spinner } from '@legalio/ui-components/spinner';
 import { Card } from '@legalio/ui-components/card';
 import { List, ListItem } from '@legalio/ui-components/list';
+const LazyPgReport = lazy(() => import('./admin/PgReportTab').then(m => ({ default: m.PgReportTab })));
 const LazyMailer = lazy(() => import('./admin/MailerPanel').then(m => ({ default: m.MailerPanel })));
-const LazySQLiteBackups = lazy(() => import('./SQLiteBackupsPanel').then((m) => ({ default: m.SQLiteBackupsPanel })));
 const LazyPlatformConfigurationPanel = lazy(() => import('./admin/PlatformConfigurationPanel').then((m) => ({ default: m.PlatformConfigurationPanel })));
 
 const CONFIGURATION_SECTIONS: Record<ConsoleConfigurationSection, PlatformConfigurationSection> = {
-  google: 'google',
-  'google-drive': 'google-drive',
-  'google-credentials': 'google-credentials',
+  storage: 'storage',
   ai: 'ai',
   smtp: 'notifications',
   'ui-texts': 'language',
-  database: 'database',
   reset: 'security',
 };
 
 async function consoleApi<T = any>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
-  const res = await fetch(`/api/auth-console${path}`, {
-    method: init.method || 'GET',
-    headers: init.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
-    body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
-    credentials: 'include',
-    cache: 'no-store',
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.message || data?.error || `HTTP ${res.status}`);
-  return data as T;
+  return apiRequest<T>(`/auth-console${path}`, { method: (init.method || 'GET') as 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', body: init.body, cache: 'no-store' });
 }
 
 /**
@@ -137,7 +126,7 @@ export const AdminUsersView: React.FC<{ initialTab?: SystemSubmenu; onManageOrga
   return (
     <div className="flex w-full flex-col space-y-g21 text-foreground">
 
-      {!configurationSection && activeTab !== 'backups' && activeTab !== 'mailer' && (
+      {!configurationSection && activeTab !== 'mailer' && activeTab !== 'pgreport' && (
         <AdminConsoleHeader
           activeTab={activeTab}
           onRefresh={() => loadConsoleData(true)}
@@ -146,17 +135,17 @@ export const AdminUsersView: React.FC<{ initialTab?: SystemSubmenu; onManageOrga
       )}
 
       <div id={`admin-system-${activeTab}-panel`} role="region" aria-label={activeTab} className="w-full">
-        {activeTab === 'mailer' ? (
+        {activeTab === 'pgreport' ? (
+          <Suspense fallback={<div role="status" className="flex min-h-g233 items-center justify-center text-sm text-muted-foreground"><Spinner size="sm" decorative /></div>}><LazyPgReport /></Suspense>
+        ) : activeTab === 'mailer' ? (
           <Suspense fallback={<p role="status">Memuat Mailer…</p>}><LazyMailer /></Suspense>
-        ) : activeTab === 'backups' ? (
-          <Suspense fallback={<p role="status">{t('sys.loading', 'Loading…')}</p>}><LazySQLiteBackups /></Suspense>
         ) : configurationSection ? (
           <Suspense fallback={<div role="status" className="flex min-h-g233 items-center justify-center text-sm text-muted-foreground"><Spinner size="sm" decorative /></div>}>
             <LazyPlatformConfigurationPanel activeSection={configurationSection} />
           </Suspense>
         ) : loadError ? (
           <Alert status="error" role="alert"><AlertIndicator /><AlertContent><AlertDescription>{t('admin.load_error', 'Data gagal dimuat')}: {loadError}</AlertDescription></AlertContent>
-            <AlertActions><Button variant="outline" size="sm" type="button" onClick={() => loadConsoleData()}>{t('admin.retry', 'Coba lagi')}</Button></AlertActions></Alert>
+            <AlertActions><Button variant="outline" size="sm" type="button" onClick={() => void loadConsoleData()}>{t('admin.retry', 'Coba lagi')}</Button></AlertActions></Alert>
         ) : isLoading ? (
           <div role="status" className="flex min-h-g233 items-center justify-center gap-g8 text-sm text-muted-foreground"><Spinner size="sm" decorative />{t('admin.loading', 'Memuat data akses admin...')}</div>
         ) : (

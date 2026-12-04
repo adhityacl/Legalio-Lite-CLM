@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
+import { api } from '@legalio/shared/apiClient';
 import {
-  Globe2,
+  HardDrive,
+  DatabaseZap,
   LayoutDashboard,
   Building2,
   ClipboardCheck,
@@ -15,10 +17,11 @@ import {
   Upload,
   Sliders,
   Mail,
-  Database,
   Languages,
   ShieldAlert,
   Radio,
+  ListChecks,
+  BookMarked,
 } from 'lucide-react';
 import { AiIcon } from './icons/AiIcon';
 import { useLanguage } from '../context/LanguageContext';
@@ -108,8 +111,11 @@ function useNavigation({ showSystemAdmin = false, activeTab, unresolvedNotifsCou
   const approvalInboxCount = useQuery({
     queryKey: ['approvals', activeTenantId, 'badge'],
     queryFn: async () => {
-      const res = await fetch('/api/approvals?box=inbox');
-      return res.ok ? ((await res.json()).stats?.waiting as number) : 0;
+      try {
+        return (await api.get<{ stats?: { waiting?: number } }>('/approvals?box=inbox')).stats?.waiting ?? 0;
+      } catch {
+        return 0;
+      }
     },
     enabled: Boolean(activeTenantId) && !showSystemAdmin && hasPermission('document.create'),
     refetchInterval: 60_000,
@@ -129,19 +135,12 @@ function useNavigation({ showSystemAdmin = false, activeTab, unresolvedNotifsCou
       systemLeaf('sessions', t('admin.tab_sessions', 'Sessions'), Radio),
       systemLeaf('organizations', t('admin.tab_organizations', 'Organizations'), Building2),
     ]),
-    systemGroup('system-google', t('sys.nav_google', 'Google'), Globe2, [
-      systemLeaf('google', t('settings.google_auth_title', 'Google Workspace Account Authentication'), Globe2),
-      systemLeaf('google-drive', t('settings.penyimpanan_file_dokumen_google_drive', 'Document Backup (Google Drive)'), FileText),
-      systemLeaf('google-credentials', t('google_setup.settings_title', 'Google Cloud Credentials'), Settings),
-    ]),
-    systemGroup('system-database', t('sys.nav_database', 'Database'), Database, [
-      systemLeaf('database', t('sqlite.sqlite_database', 'SQLite Database'), Database),
-      systemLeaf('backups', t('backup.title', 'Backup & Restore'), Database),
-    ]),
+    systemLeaf('storage', t('storage.title', 'Storage'), HardDrive),
     systemLeaf('ai', t('sys.nav_ai', 'AI Model'), AiIcon),
     systemLeaf('mailer', t('mailer.nav', 'Mailer'), Mail),
     systemLeaf('smtp', t('tb.config_smtp', 'SMTP relay'), Mail),
     systemLeaf('ui-texts', t('tb.config_texts_short', 'UI texts'), Languages),
+    systemLeaf('pgreport', t('pgr.nav', 'PgReport'), DatabaseZap),
     systemLeaf('reset', t('sys.nav_reset', 'System reset'), ShieldAlert),
   ];
   if (showSystemAdmin && hasPlatformPermission('platform.access')) {
@@ -154,11 +153,13 @@ function useNavigation({ showSystemAdmin = false, activeTab, unresolvedNotifsCou
     can('document.view') && { id: 'partners', label: t('nav.partners', 'Mitra Kerja'), icon: Building2, active: partnerChildren.some(c => c.active), children: partnerChildren },
     can('document.view') && { id: 'contracts', label: t('nav.contracts', 'Kontrak'), icon: FileText, active: activeTab === 'contracts', badge: expiringContractsCount },
     can('document.view') && modules.commercialDocuments && { id: 'ios', label: t('nav.ios', '{docs}'), icon: FileSpreadsheet, active: activeTab === 'ios' },
+    can('document.view') && { id: 'obligations', label: t('nav.obligations', 'Obligations'), icon: ListChecks, active: activeTab === 'obligations' },
     can('document.view') && { id: 'notifikasi', label: t('nav.notifications', 'Notifikasi'), icon: Bell, active: activeTab === 'notifikasi', badge: unresolvedNotifsCount },
   ].filter(Boolean) as NavEntry[];
   const documents: NavEntry[] = [
     can('document.create') && { id: 'create-contract', label: t('nav.create_contract', 'Dokumen Saya'), icon: FileSignature, active: activeTab === 'create-contract' },
     can('document.create') && { id: 'document-approval', label: t('nav.document_approval', 'My Approval'), icon: ClipboardCheck, active: activeTab === 'document-approval', badge: approvalInboxCount },
+    can('document.view') && { id: 'clauses', label: t('nav.clauses', 'Clause library'), icon: BookMarked, active: activeTab === 'clauses' },
   ].filter(Boolean) as NavEntry[];
   /* Administration (PRD §6.1): System Admin only in the standalone console for platform administrators,
      Import Data for tenant admins, and exactly one Settings entry for whoever may open one of its tabs. */
@@ -288,12 +289,14 @@ interface PaletteItem {
 const EMPTY_SEARCH_RESULTS: WorkspaceSearchResult[] = [];
 
 /** Search available navigation and the current workspace's visible records. */
-function NavigationCommandPalette({ sections, onNavigate, searchResults = EMPTY_SEARCH_RESULTS, searchLoading, onSelectSearchResult }: {
+function NavigationCommandPalette({ sections, onNavigate, searchResults = EMPTY_SEARCH_RESULTS, searchLoading, onSelectSearchResult, onSearchQueryChange }: {
   sections: NavSection[];
   onNavigate: (tab: string) => void;
   searchResults?: WorkspaceSearchResult[];
   searchLoading?: boolean;
   onSelectSearchResult?: (result: WorkspaceSearchResult) => void;
+  /** Called with the text typed in the palette, so the host can run a server-side search for it. */
+  onSearchQueryChange?: (query: string) => void;
 }) {
   const { t } = useLanguage();
   const [query, setQuery] = useState('');
@@ -319,12 +322,13 @@ function NavigationCommandPalette({ sections, onNavigate, searchResults = EMPTY_
   useEffect(() => { set(items); }, [items, set]);
   return (
     <CommandPalettePanel>
-      <CommandPaletteCombobox collection={collection} inputValue={query} onInputValueChange={details => setQuery(details.inputValue)}
+      <CommandPaletteCombobox collection={collection} inputValue={query} onInputValueChange={details => { setQuery(details.inputValue); onSearchQueryChange?.(details.inputValue); }}
         onSelect={details => {
           const item = items.find(candidate => candidate.id === details.itemValue);
           if (item?.record) onSelectSearchResult?.(item.record);
           else if (item) onNavigate(item.target);
           setQuery('');
+          onSearchQueryChange?.('');
         }}>
         <CommandPaletteSearch placeholder={onSelectSearchResult ? t('nav.workspace_search_placeholder', 'Search menu, vendor, or document...') : t('nav.search_placeholder', 'Cari menu...')} />
         <CommandPaletteList>
@@ -358,7 +362,7 @@ function NavigationCommandPalette({ sections, onNavigate, searchResults = EMPTY_
  * Application shell (moduix Sidebar dashboard block): a resizable, collapsible navigation panel beside
  * the content inset on desktop, and the same navigation in a moduix Drawer on small screens.
  */
-export function AppShell({ navigation, header, children, className, searchResults, searchLoading, onSelectSearchResult }: {
+export function AppShell({ navigation, header, children, className, searchResults, searchLoading, onSelectSearchResult, onSearchQueryChange }: {
   navigation: AppNavigationProps;
   header: React.ReactNode;
   children: React.ReactNode;
@@ -366,6 +370,7 @@ export function AppShell({ navigation, header, children, className, searchResult
   searchResults?: WorkspaceSearchResult[];
   searchLoading?: boolean;
   onSelectSearchResult?: (result: WorkspaceSearchResult) => void;
+  onSearchQueryChange?: (query: string) => void;
 }) {
   const { t } = useLanguage();
   const desktop = useIsDesktop();
@@ -384,14 +389,16 @@ export function AppShell({ navigation, header, children, className, searchResult
       <Sidebar className={`h-screen w-full ${className ?? ''}`} defaultSize={savedSize()} onResizeEnd={details => localStorage.setItem(SIZE_KEY, JSON.stringify(details.size))}>
         <SidebarPanel role="navigation" aria-label={t('nav.main_title', 'Menu Utama')} className="hidden bg-muted md:flex">
           {desktop && <>
-            <SidebarHeader className="h-g42 border-b border-border py-0">{switcher}</SidebarHeader>
+            {/* role="group": a header/footer inside the navigation landmark is not the page's banner/contentinfo. */}
+            <SidebarHeader role="group" className="h-g42 border-b border-border py-0">{switcher}</SidebarHeader>
             <SidebarContent>
               <NavigationGroups sections={sections} onNavigate={navigate} rail />
             </SidebarContent>
-            <SidebarFooter><StatusFooter /></SidebarFooter>
+            <SidebarFooter role="group"><StatusFooter /></SidebarFooter>
           </>}
+          {/* Inside the navigation landmark (so the separator is not content outside every landmark); pinned to the panel's inner edge. */}
+          <SidebarResizeTrigger aria-label={t('nav.resize_menu', 'Ubah lebar menu')} className="absolute inset-y-0 right-0 hidden md:flex" />
         </SidebarPanel>
-        <SidebarResizeTrigger aria-label={t('nav.resize_menu', 'Ubah lebar menu')} className="hidden md:flex" />
         <SidebarTrigger aria-label={t('nav.collapse_menu', 'Kecilkan Menu')} className="hidden md:inline-flex" />
         <SidebarInset className="flex min-w-0 flex-col overflow-hidden">
           {header}
@@ -418,7 +425,7 @@ export function AppShell({ navigation, header, children, className, searchResult
           </DrawerPositioner>
         </Drawer>
       )}
-      <NavigationCommandPalette sections={sections} onNavigate={navigate} searchResults={searchResults} searchLoading={searchLoading} onSelectSearchResult={onSelectSearchResult} />
+      <NavigationCommandPalette sections={sections} onNavigate={navigate} searchResults={searchResults} searchLoading={searchLoading} onSelectSearchResult={onSelectSearchResult} onSearchQueryChange={onSearchQueryChange} />
     </CommandPalette>
   );
 }

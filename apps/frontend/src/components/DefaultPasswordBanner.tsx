@@ -1,3 +1,5 @@
+import { accountApi } from '../api/account';
+import { errorMessage } from '../api/client';
 import React, { useEffect, useId, useState } from 'react';
 import { useLanguage } from '../context/LanguageContext';
 import { Button } from '@legalio/ui-components/button';
@@ -7,17 +9,19 @@ import { Collapsible, CollapsibleBody, CollapsibleContent, CollapsibleIndicator,
 import {
   Dialog, DialogBackdrop, DialogBody, DialogCloseIcon, DialogCloseTrigger, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogPositioner, DialogTitle, DialogTrigger,
 } from '@legalio/ui-components/dialog';
-import { GoogleCredentialsDialog } from './settings/GoogleCredentialsDialog';
+import { voidHandler } from '@legalio/shared/voidHandler';
 interface DefaultPasswordBannerProps {
   /** Opens the user administration screen, for changing other accounts. */
   onOpenSecurity: () => void;
+  /** Opens the Storage page of the System Console, where the file storage is connected. */
+  onOpenStorage: () => void;
   /**
-   * Whether the Google setup reminder belongs on the current page. It is a
+   * Whether the file storage reminder belongs on the current page. It is a
    * one-time setup task, so it only shows where it is acted on (dashboard and
    * settings) instead of costing vertical space on every list. The default
    * password warning ignores this and always shows.
    */
-  showGoogleSetup?: boolean;
+  showStorageSetup?: boolean;
 }
 
 type SaveState =
@@ -29,14 +33,14 @@ type SaveState =
 const MIN_PASSWORD_LENGTH = 8;
 
 /**
- * First-run guidance for a superuser: shown while the Google credential files
- * aren't uploaded yet, or while an install upgraded from an older release still
+ * First-run guidance for a superuser: shown while file storage (Tencent COS)
+ * isn't connected yet, or while an install upgraded from an older release still
  * uses the old shipped admin password. Hidden for everyone else.
  */
-export const DefaultPasswordBanner: React.FC<DefaultPasswordBannerProps> = ({ onOpenSecurity, showGoogleSetup = true }) => {
+export const DefaultPasswordBanner: React.FC<DefaultPasswordBannerProps> = ({ onOpenSecurity, onOpenStorage, showStorageSetup = true }) => {
   const { t } = useLanguage();
   const [passwordActive, setPasswordActive] = useState(false);
-  const [googleIncomplete, setGoogleIncomplete] = useState(false);
+  const [storageIncomplete, setStorageIncomplete] = useState(false);
   const [open, setOpen] = useState(false);
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
@@ -48,19 +52,18 @@ export const DefaultPasswordBanner: React.FC<DefaultPasswordBannerProps> = ({ on
   const errorId = useId();
 
   const refresh = () =>
-    fetch('/api/system/status', { cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
+    accountApi.systemStatus()
       .then((data) => {
         setPasswordActive(Boolean(data?.defaultAdminPasswordActive));
-        setGoogleIncomplete(Boolean(data?.googleSetupIncomplete));
+        setStorageIncomplete(Boolean(data?.storageSetupIncomplete));
       })
       .catch(() => undefined);
 
   useEffect(() => {
-    refresh();
+    void refresh();
   }, []);
 
-  if (!passwordActive && !(googleIncomplete && showGoogleSetup)) return null;
+  if (!passwordActive && !(storageIncomplete && showStorageSetup)) return null;
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -74,14 +77,10 @@ export const DefaultPasswordBanner: React.FC<DefaultPasswordBannerProps> = ({ on
     }
     setState({ kind: 'saving' });
     try {
-      const res = await fetch('/api/auth/change-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ currentPassword: current, newPassword: next, revokeOtherSessions: true }),
-      });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data?.message || t('security.password_change_failed', 'The password could not be changed. Check the current password.'));
+      try {
+        await accountApi.changePassword({ currentPassword: current, newPassword: next, revokeOtherSessions: true });
+      } catch (failure) {
+        throw new Error(errorMessage(failure, t('security.password_change_failed', 'The password could not be changed. Check the current password.')));
       }
       setState({ kind: 'done' });
       setPasswordActive(false);
@@ -104,13 +103,13 @@ export const DefaultPasswordBanner: React.FC<DefaultPasswordBannerProps> = ({ on
         ) : (
           <Collapsible>
             <CollapsibleTrigger className="font-semibold">
-              {t('google_setup.summary', 'Penyiapan Google')}
+              {t('storage_setup.summary', 'File storage setup')}
               <CollapsibleIndicator />
             </CollapsibleTrigger>
             <CollapsibleContent>
               <CollapsibleBody>
                 <AlertDescription>
-                  {t('google_setup.finish_setup', 'Finish setup: upload your Google Service Account and OAuth Client JSON files to enable Drive, Sheets and Google sign-in.')}
+                  {t('storage_setup.finish_setup', 'Finish setup: connect Tencent COS so uploaded files can be stored.')}
                 </AlertDescription>
               </CollapsibleBody>
             </CollapsibleContent>
@@ -131,7 +130,7 @@ export const DefaultPasswordBanner: React.FC<DefaultPasswordBannerProps> = ({ on
                   <DialogCloseIcon aria-label={t('common.close', 'Close')} />
                   <DialogDescription>{t('security.change_password_desc', 'Other sessions will be signed out after the change.')}</DialogDescription>
                 </DialogHeader>
-                <form onSubmit={submit} noValidate aria-busy={state.kind === 'saving'}>
+                <form onSubmit={voidHandler(submit)} noValidate aria-busy={state.kind === 'saving'}>
                   <DialogBody className="grid gap-g13">
                     {[
                       { id: currentId, label: t('security.current_password', 'Current password'), value: current, set: setCurrent, auto: 'current-password' as const },
@@ -167,9 +166,7 @@ export const DefaultPasswordBanner: React.FC<DefaultPasswordBannerProps> = ({ on
           </Dialog>
         )}
         {passwordActive && <Button size="sm" variant="outline" onClick={onOpenSecurity}>{t('security.manage_users', 'Manage users')}</Button>}
-        {googleIncomplete && showGoogleSetup && (
-          <GoogleCredentialsDialog onClose={refresh} trigger={<Button size="sm">{t('google_setup.button', 'Hubungkan Google')}</Button>} />
-        )}
+        {storageIncomplete && showStorageSetup && <Button size="sm" onClick={onOpenStorage}>{t('storage_setup.button', 'Connect storage')}</Button>}
       </AlertActions>
     </Alert>
   );

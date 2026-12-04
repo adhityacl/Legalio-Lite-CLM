@@ -8,10 +8,10 @@
  * substring or fuzzy match. A record without a verifiable department is
  * visible only to organization-scope contexts (tenant admin / platform).
  */
-import type Database from 'better-sqlite3';
+import type { Sql } from './db';
 import { departmentScope, type OrgContext } from './rbac';
 
-export type RecordKind = 'partner' | 'contract' | 'io' | 'spending' | 'evaluation' | 'notification';
+export type RecordKind = 'partner' | 'contract' | 'io' | 'spending' | 'evaluation' | 'notification' | 'obligation';
 
 export const normalizeDepartmentName = (value: unknown): string =>
   String(value ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
@@ -24,9 +24,11 @@ export interface RecordCollections {
   ios: any[];
 }
 
-/** Request-local resolver for one organization. Build once per request; it memoizes lookups. */
-export function createOrganizationScope(db: Database.Database, organizationId: string, collections: RecordCollections) {
-  const teams = db.prepare(`SELECT id, name FROM team WHERE organizationId = ?`).all(organizationId) as Array<{ id: string; name: string }>;
+export type Team = { id: string; name: string };
+export const teamsOf = (db: Sql, organizationId: string) => db.all<Team>(`SELECT id, name FROM team WHERE "organizationId" = ?`, organizationId);
+
+/** Request-local resolver for one organization (`teams` from teamsOf). Build once per request; it memoizes lookups. */
+export function createOrganizationScope(teams: Team[], organizationId: string, collections: RecordCollections) {
   const teamByName = new Map<string, string | null>();
   for (const team of teams) {
     const key = normalizeDepartmentName(team.name);
@@ -72,6 +74,16 @@ export function createOrganizationScope(db: Database.Database, organizationId: s
         return partnerDepartment(partnerFor(record.vendor_id || record.partner_id, record.vendor_name || record.partner_name));
       case 'evaluation':
         return partnerDepartment(partnerFor(record.partner_id || record.supplier_id, record.supplier_name));
+      case 'obligation': {
+        // An obligation belongs to the record it is attached to (contract, then order, then partner); an unattached one to its department.
+        const contract = record.contract_id ? contractById.get(record.contract_id) : undefined;
+        if (contract) return contractDepartment(contract);
+        const io = record.io_id ? ioById.get(record.io_id) : undefined;
+        if (io) return departmentOf('io', io);
+        const partner = record.partner_id ? partnerById.get(record.partner_id) : undefined;
+        if (partner) return partnerDepartment(partner);
+        return teamOf(record.responsible_department);
+      }
       case 'notification': {
         const contract = record.parent_id ? contractById.get(record.parent_id) : undefined;
         if (contract) return contractDepartment(contract);

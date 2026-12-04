@@ -1,3 +1,5 @@
+import { partnersApi } from '../api/partners';
+import { errorMessage } from '../api/client';
 import { ModalFrame } from './ui/modal-frame';
 import React, { useState, useRef } from 'react';
 import { getActiveFormattingLocale } from '@legalio/shared/currencyUtils';
@@ -21,16 +23,13 @@ import { Alert, AlertContent, AlertDescription, AlertIndicator } from '@legalio/
 import { Tooltip, TooltipBody, TooltipTrigger } from '@legalio/ui-components/tooltip';
 import { Spinner } from '@legalio/ui-components/spinner';
 import { Avatar, AvatarFallback } from '@legalio/ui-components/avatar';
+import { voidHandler } from '@legalio/shared/voidHandler';
 interface UploadDDModalProps {
   partner: Partner;
   docName: string;
   isOpen: boolean;
   onClose: () => void;
   onSuccess: (updatedPartner: Partner) => void;
-  getAuthHeaders: () => Record<string, string>;
-  userEmail?: string;
-  userName?: string;
-  userRole?: string;
 }
 
 export const UploadDDModal: React.FC<UploadDDModalProps> = ({
@@ -39,10 +38,6 @@ export const UploadDDModal: React.FC<UploadDDModalProps> = ({
   isOpen,
   onClose,
   onSuccess,
-  getAuthHeaders,
-  userEmail,
-  userName,
-  userRole,
 }) => {
   const { t, language } = useLanguage();
   const { policy } = useTenantSettings();
@@ -101,26 +96,12 @@ export const UploadDDModal: React.FC<UploadDDModalProps> = ({
     setIsDeletingFileId(fileId);
     setError(null);
     try {
-      const res = await fetch(`/api/partners/${partner.partner_id}/dd-file`, {
-        method: 'DELETE',
-        headers: getAuthHeaders(),
-        body: JSON.stringify({
-          docName,
-          fileId,
-          userEmail: userEmail || 'user@app',
-          userName: userName || 'User',
-          userRole: userRole || 'Legal',
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || t('dd_upload.gagal_menghapus_file', 'Gagal menghapus file.'));
-      }
+      const data = await partnersApi.deleteDdFile(partner.partner_id, { docName, fileId });
       if (data.partner) {
         onSuccess(data.partner);
       }
     } catch (err: any) {
-      setError(err?.message || t('dd_upload.terjadi_kesalahan_saat_menghapus_file', 'Terjadi kesalahan saat menghapus file.'));
+      setError(errorMessage(err, t('dd_upload.terjadi_kesalahan_saat_menghapus_file', 'Terjadi kesalahan saat menghapus file.')));
     } finally {
       setIsDeletingFileId(null);
     }
@@ -152,21 +133,9 @@ export const UploadDDModal: React.FC<UploadDDModalProps> = ({
         fileName: finalFileName,
         fileData: fileBase64,
         expiryDate: expiryDate.trim(),
-        userEmail: userEmail || 'user@app',
-        userName: userName || 'User',
-        userRole: userRole || 'Legal',
       };
 
-      const res = await fetch(`/api/partners/${partner.partner_id}/upload-dd`, {
-        method: 'POST',
-        headers: getAuthHeaders(),
-        body: JSON.stringify(payload),
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || t('dd_upload.gagal_mengunggah_dokumen_ke_google_drive', 'Gagal mengunggah dokumen ke Google Drive.'));
-      }
+      const data = await partnersApi.uploadDd(partner.partner_id, payload);
 
       if (data.partner) {
         onSuccess(data.partner);
@@ -205,7 +174,7 @@ export const UploadDDModal: React.FC<UploadDDModalProps> = ({
         </div>
 
         {/* Content */}
-        <form onSubmit={handleSubmit} className="p-g13 sm:p-g21 space-y-g13 overflow-y-auto flex-1">
+        <form onSubmit={voidHandler(handleSubmit)} className="p-g13 sm:p-g21 space-y-g13 overflow-y-auto flex-1">
           {/* List of previously uploaded annual/versioned files */}
           {existingFiles.length > 0 && (
             <div className="space-y-g8">
@@ -247,7 +216,7 @@ export const UploadDDModal: React.FC<UploadDDModalProps> = ({
                       )}
                       <Tooltip><TooltipTrigger asChild><Button variant="secondary"
                         type="button"
-                        onClick={() => handleDeleteExistingFile(f.id)}
+                        onClick={() => void handleDeleteExistingFile(f.id)}
                         disabled={isDeletingFileId === f.id}
                       >
                         {isDeletingFileId === f.id ? (
@@ -334,12 +303,12 @@ export const UploadDDModal: React.FC<UploadDDModalProps> = ({
               {isUploading ? (
                 <>
                   <Spinner size="sm" decorative />
-                  <span>{t('partners.uploading_to_drive', 'Mengunggah ke Drive...')}</span>
+                  <span>{t('partners.uploading_to_drive', 'Mengunggah...')}</span>
                 </>
               ) : (
                 <>
                   <Upload className="w-g13 h-g13" />
-                  <span>{t('partners.upload_to_drive_btn', 'Upload ke Google Drive')}</span>
+                  <span>{t('partners.upload_to_drive_btn', 'Upload file')}</span>
                 </>
               )}
             </Button>

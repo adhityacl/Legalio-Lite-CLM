@@ -1,3 +1,5 @@
+import { ordersApi } from '../api/orders';
+import { errorMessage } from '../api/client';
 import { AlphabeticalSelect } from './ui/alphabetical-select';
 import { FormSection } from '@legalio/ui-components/blocks';
 import React, { useState, useEffect } from 'react';
@@ -22,6 +24,7 @@ import { Alert, AlertContent, AlertDescription, AlertIndicator } from '@legalio/
 import { Text } from '@legalio/ui-components/text';
 import { Tooltip, TooltipBody, TooltipTrigger } from '@legalio/ui-components/tooltip';
 import { NumberInput, NumberInputControl, NumberInputDecrementTrigger, NumberInputIncrementTrigger, NumberInputInput } from '@legalio/ui-components/number-input';
+import { voidHandler } from '@legalio/shared/voidHandler';
 interface IOModalProps {
   ioToEdit?: InsertionOrder | null;
   contracts: Contract[];
@@ -63,7 +66,7 @@ export const IOModal: React.FC<IOModalProps> = ({
   const [contractId, setContractId] = useState(ioToEdit?.contract_id || '');
   const [nomorIO, setNomorIO] = useState(ioToEdit?.io_number || '');
   const [partnerId, setPartnerId] = useState(ioToEdit?.partner_id || (partners[0]?.partner_id || ''));
-  const [kanalMedia, setKanalMedia] = useState(ioToEdit?.media_channel || 'Digital Banner & Social Media');
+  const [kanalMedia, setKanalMedia] = useState(ioToEdit?.media_channel || '');
 
   // Filter contracts based on selected partner
   const availableContracts = React.useMemo(() => {
@@ -90,8 +93,8 @@ export const IOModal: React.FC<IOModalProps> = ({
       }
     }
   };
-  const [tanggalMulai, setTanggalMulai] = useState(ioToEdit?.start_date || '2026-08-01');
-  const [tanggalBerakhir, setTanggalBerakhir] = useState(ioToEdit?.end_date || '2026-11-30');
+  const [tanggalMulai, setTanggalMulai] = useState(ioToEdit?.start_date || '');
+  const [tanggalBerakhir, setTanggalBerakhir] = useState(ioToEdit?.end_date || '');
   const tenantCurrency = useTenantSettings().policy.settings.defaultCurrency;
   const [currency, setCurrency] = useState<string>(ioToEdit?.currency || tenantCurrency);
   const [nilaiIO, setNilaiIO] = useState<number>(ioToEdit?.io_value ?? 0);
@@ -107,7 +110,7 @@ export const IOModal: React.FC<IOModalProps> = ({
       if (isMounted && res.rate) {
         setHistoricalRate(res.rate);
       }
-    });
+    }).catch(() => undefined);
     return () => { isMounted = false; };
   }, [currency, tanggalMulai]);
 
@@ -123,15 +126,15 @@ export const IOModal: React.FC<IOModalProps> = ({
   const generateAutoTitle = (pId: string, kanal: string, tglMulai: string) => {
     const vendorName = getVendorName(pId);
     const kanalStr = kanal.trim() || 'Kanal';
-    return `${vendorName}_IO_${kanalStr}_${tglMulai}`;
+    return [vendorName, 'IO', kanalStr, tglMulai].filter(Boolean).join('_');
   };
 
   const [isAutoTitle, setIsAutoTitle] = useState(!ioToEdit?.io_title);
   const [judulIO, setJudulIO] = useState(() => {
     if (ioToEdit?.io_title) return ioToEdit.io_title;
     const initialPartnerId = ioToEdit?.partner_id || (partners[0]?.partner_id || '');
-    const initialKanal = ioToEdit?.media_channel || 'Digital Banner & Social Media';
-    const initialStartDate = ioToEdit?.start_date || '2026-08-01';
+    const initialKanal = ioToEdit?.media_channel || '';
+    const initialStartDate = ioToEdit?.start_date || '';
     return generateAutoTitle(initialPartnerId, initialKanal, initialStartDate);
   });
 
@@ -223,32 +226,7 @@ export const IOModal: React.FC<IOModalProps> = ({
     setError(null);
     setParseSuccessMsg(null);
     try {
-      let response: Response;
-      if (rawFileObj) {
-        const formData = new FormData();
-        formData.append('file', rawFileObj);
-        response = await fetch('/api/ios/parse', {
-          method: 'POST',
-          body: formData,
-        });
-      } else {
-        response = await fetch('/api/ios/parse', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pdfBase64: fileData })
-        });
-      }
-      const contentType = response.headers.get('content-type');
-      let result;
-      if (contentType && contentType.includes('application/json')) {
-        result = await response.json();
-      } else {
-        const text = await response.text();
-        throw new Error(text && text.trim().startsWith('<') ? t('io.koneksi_ai_server_timeout_atau_sibuk', 'Koneksi AI Server timeout atau sibuk. Silakan coba kembali beberapa saat lagi.') : (text || t('io.gagal_memproses_io', 'Gagal memproses IO')));
-      }
-      if (!response.ok) {
-        throw new Error(result.error || t('io.failed_to_parse_io', 'Failed to parse IO'));
-      }
+      const result = await ordersApi.parse(rawFileObj ?? { pdfBase64: fileData });
       if (result.success && result.data) {
         const parsed = result.data;
         if (parsed.io_number) setNomorIO(parsed.io_number);
@@ -308,8 +286,8 @@ export const IOModal: React.FC<IOModalProps> = ({
           setTimeout(() => setParseSuccessMsg(null), 6000);
         }
       }
-    } catch (err: any) {
-      setError(err.message || t('io.error_parsing_document', 'Error parsing document'));
+    } catch (err) {
+      setError(errorMessage(err, t('io.koneksi_ai_server_timeout_atau_sibuk', 'Koneksi AI Server timeout atau sibuk. Silakan coba kembali beberapa saat lagi.')));
     } finally {
       setIsParsing(false);
     }
@@ -410,7 +388,7 @@ export const IOModal: React.FC<IOModalProps> = ({
   const issues = checks.filter((check) => check.status !== 'ok');
 
   return (
-    <form onSubmit={handleSubmit} className="w-full min-w-0 space-y-g21" aria-labelledby="io-form-heading">
+    <form onSubmit={voidHandler(handleSubmit)} className="w-full min-w-0 space-y-g21" aria-labelledby="io-form-heading">
       <div className="flex flex-wrap items-center justify-between gap-g13">
         <Heading as="h2" size="md" weight="semibold" id="io-form-heading">
           {ioToEdit?.io_id ? t('form.io.title_edit', 'Edit Insertion Order') : t('so.form.page_title_new', 'Submit a new service order')}
@@ -655,7 +633,7 @@ export const IOModal: React.FC<IOModalProps> = ({
               </FileUploadDropzone>
               <FileUploadHiddenInput />
             </FileUpload>
-            {fileData && <Button variant="secondary" onClick={handleParseIO} loading={isParsing} className="self-start">{isParsing ? t('io.parsing', 'Parsing...') : t('io.parse_file', 'Parse File')}</Button>}
+            {fileData && <Button variant="secondary" onClick={voidHandler(handleParseIO)} loading={isParsing} className="self-start">{isParsing ? t('io.parsing', 'Parsing...') : t('io.parse_file', 'Parse File')}</Button>}
             </FormSection>
 
             {parseSuccessMsg && (

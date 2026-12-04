@@ -1,12 +1,14 @@
+import { api, apiRequest, errorMessage, isApiError } from '@legalio/shared/apiClient';
 import React, { useEffect, useState } from 'react';
 import { authClient } from '../lib/auth-client';
 import { useAuth } from '../context/AuthContext';
 import { LANGUAGE_OPTIONS, useLanguage, type Language } from '../context/LanguageContext';
-import { Clock, Mail } from 'lucide-react';
+import { Clock, KeyRound, Mail } from 'lucide-react';
 import { Spinner } from '@legalio/ui-components/spinner';
 import { Button } from '@legalio/ui-components/button';
 import { Alert, AlertContent, AlertDescription, AlertIndicator } from '@legalio/ui-components/alert';
 import { Card, CardDescription, CardTitle } from '@legalio/ui-components/card';
+import { EMPTY_STORAGE, StorageFields, type StorageValues } from './settings/StorageFields';
 import { Checkbox, CheckboxControl, CheckboxHiddenInput, CheckboxLabel } from '@legalio/ui-components/checkbox';
 import { Input } from '@legalio/ui-components/input';
 import { Field, FieldLabel } from '@legalio/ui-components/field';
@@ -15,6 +17,14 @@ import { Text } from '@legalio/ui-components/text';
 import { capturePendingInvitation, loadInvitationPreview, type InvitationPreview } from './account/InvitationPrompt';
 import { Image } from '@legalio/ui-components/image';
 import { Avatar, AvatarFallback } from '@legalio/ui-components/avatar';
+interface SsoOrganizationHint { slug: string; name: string }
+/** `/sso/<organization-slug>`: the per-organization sign-in link. */
+const ssoSlugFromPath = (): string => /^\/sso\/([a-z0-9-]{1,80})\/?$/i.exec(window.location.pathname)?.[1]?.toLowerCase() ?? '';
+const startSso = (slug: string, loginHint?: string) => {
+  const query = loginHint ? `?login_hint=${encodeURIComponent(loginHint)}` : '';
+  window.location.assign(`/api/sso/${encodeURIComponent(slug)}/start${query}`);
+};
+
 interface SignInFormProps {
   allowRegistration?: boolean;
   onOpenPrivacyPolicy?: () => void;
@@ -45,6 +55,42 @@ export const SignInForm: React.FC<SignInFormProps> = ({ onOpenPrivacyPolicy, onO
   // True on a fresh install with no admin yet: this screen becomes "create the admin account".
   const [setupMode, setSetupMode] = useState(false);
   const [statusReady, setStatusReady] = useState(false);
+  // First step of a brand-new install: no DATABASE_URL and no saved connection yet.
+  const [needsDatabase, setNeedsDatabase] = useState(false);
+  const [database, setDatabase] = useState({ host: '', port: '5432', user: '', password: '', database: '', ssl: false });
+  const [storage, setStorage] = useState<StorageValues>(EMPTY_STORAGE);
+  const setDb = (key: keyof typeof database) => (e: React.ChangeEvent<HTMLInputElement>) => setDatabase(prev => ({ ...prev, [key]: e.target.value }));
+
+  // Single sign-on: the per-organization link (/sso/<slug>), or organizations found for the typed e-mail domain.
+  const [ssoSlug] = useState(ssoSlugFromPath);
+  const [ssoOrgs, setSsoOrgs] = useState<SsoOrganizationHint[]>([]);
+  const [ssoChecked, setSsoChecked] = useState(!ssoSlug);
+  const [ssoError, setSsoError] = useState(() => {
+    const code = new URLSearchParams(window.location.search).get('sso_error');
+    if (code) {
+      try { window.history.replaceState(null, '', window.location.pathname + window.location.hash); } catch { /* history unavailable */ }
+    }
+    return code && /^[A-Z_]{3,60}$/.test(code) ? code : '';
+  });
+  useEffect(() => {
+    if (!ssoSlug) return;
+    let active = true;
+    api.get<{ organizations: SsoOrganizationHint[] }>(`/sso/lookup?slug=${encodeURIComponent(ssoSlug)}`, { notifyUnauthorized: false })
+      .then((result) => { if (active) setSsoOrgs(result.organizations ?? []); })
+      .catch(() => undefined)
+      .finally(() => { if (active) setSsoChecked(true); });
+    return () => { active = false; };
+  }, [ssoSlug]);
+  useEffect(() => {
+    if (ssoSlug || !/^[^@\s]+@[^@\s]+\.[^@\s]{2,}$/.test(email)) { if (!ssoSlug) setSsoOrgs([]); return; }
+    let active = true;
+    const timer = window.setTimeout(() => {
+      api.get<{ organizations: SsoOrganizationHint[] }>(`/sso/lookup?email=${encodeURIComponent(email)}`, { notifyUnauthorized: false })
+        .then((result) => { if (active) setSsoOrgs(result.organizations ?? []); })
+        .catch(() => { if (active) setSsoOrgs([]); });
+    }, 400);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [email, ssoSlug]);
 
   // An invitation link survives sign-in/registration in this tab (PRD §8.4).
   const [invitation, setInvitation] = useState<InvitationPreview | null>(null);
@@ -67,15 +113,35 @@ export const SignInForm: React.FC<SignInFormProps> = ({ onOpenPrivacyPolicy, onO
     return () => { active = false; };
   }, [allowRegistration, linkToken, previewAttempt]);
 
-  useEffect(() => {
-    fetch('/api/system/public-status', { cache: 'no-store' })
-      .then((res) => {
-        if (!res.ok && !allowRegistration) throw new Error(t('sys.status_failed', 'Could not load system status. Refresh to retry.'));
-        return res.ok ? res.json() : null;
-      })
-      .then((status) => { setSetupMode(Boolean(status?.needsSetup)); setPublicUrl(status?.publicUrl || window.location.origin); setStatusReady(true); })
-      .catch((err) => { if (!allowRegistration) setError(err.message); });
-  }, [allowRegistration]);
+  const loadStatus = () => apiRequest<any>('/system/public-status', { cache: 'no-store' })
+    .catch((err) => {
+      if (!allowRegistration) throw new Error(isApiError(err) && err.status > 0 ? t('sys.status_failed', 'Could not load system status. Refresh to retry.') : err.message);
+      if (isApiError(err) && err.status > 0) return null;
+      throw err;
+    })
+    .then((status) => { setNeedsDatabase(Boolean(status?.needsDatabase)); setSetupMode(Boolean(status?.needsSetup)); setPublicUrl(status?.publicUrl || window.location.origin); setStatusReady(true); })
+    .catch((err) => { if (!allowRegistration) setError(err.message); });
+  useEffect(() => { void loadStatus(); }, [allowRegistration]);
+
+  const connectDatabase = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoading(true);
+    setError('');
+    try {
+      try {
+        await api.post('/system/database', { ...database, port: Number(database.port) }, { notifyUnauthorized: false });
+      } catch (err) {
+        // 409: the database was connected meanwhile (another tab or visitor); the status below shows the next step.
+        if (!(isApiError(err) && err.status === 409)) throw err;
+      }
+      setDatabase(prev => ({ ...prev, password: '' }));
+      await loadStatus();
+    } catch (err: any) {
+      setError(errorMessage(err, t('db_setup.failed', 'Could not connect to the database.')));
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const handleOpenPrivacy = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -101,6 +167,7 @@ export const SignInForm: React.FC<SignInFormProps> = ({ onOpenPrivacyPolicy, onO
     e.preventDefault();
     setLoading(true);
     setError('');
+    setSsoError('');
 
     try {
       if (allowRegistration && !setupMode) {
@@ -110,18 +177,17 @@ export const SignInForm: React.FC<SignInFormProps> = ({ onOpenPrivacyPolicy, onO
         } catch { /* storage unavailable */ }
       }
       if (setupMode) {
-        const res = await fetch('/api/system/setup', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name, email, password, publicUrl }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          if (data.error === 'ALREADY_SET_UP') setSetupMode(false);
-          setError(data.message || t('login.setup_failed', 'Could not create the admin account.'));
+        let data: { publicUrl?: string };
+        try {
+          data = await api.post<{ publicUrl?: string }>('/system/setup', { name, email, password, publicUrl, storage });
+        } catch (err) {
+          if (!isApiError(err) || err.status === 0) throw err;
+          if (err.error === 'ALREADY_SET_UP' || err.code === 'ALREADY_SET_UP') setSetupMode(false);
+          setError(errorMessage(err, t('login.setup_failed', 'Could not create the admin account.')));
           return;
         }
         setSetupMode(false);
+        setStorage(prev => ({ ...prev, secretKey: '' }));
         if (data.publicUrl && data.publicUrl !== window.location.origin) {
           window.location.assign(data.publicUrl);
           return;
@@ -170,9 +236,57 @@ export const SignInForm: React.FC<SignInFormProps> = ({ onOpenPrivacyPolicy, onO
   const isPending = /menunggu|pending/i.test(error);
   const blocked = loading || (!allowRegistration && !statusReady) || (Boolean(linkToken) && invitationState !== 'ready');
   const invited = invitationState === 'ready' && invitation !== null && !setupMode;
+  const ssoMessage = ssoError ? t(`sso.error.${ssoError}`, t('sso.error.generic', 'Single sign-on failed. Please try again or contact your administrator.')) : '';
+  const errorAlert = (error || ssoMessage) && (
+    <Alert status={isPending ? 'warning' : 'error'} role="alert">
+      <AlertIndicator />
+      <AlertContent><AlertDescription className="text-sm">{error || ssoMessage}</AlertDescription></AlertContent>
+    </Alert>
+  );
   const shell = (card: React.ReactNode) => (
     <AuthShell invitationContext={Boolean(linkToken)} language={language} setLanguage={setLanguage} t={t} onOpenPrivacy={handleOpenPrivacy} onOpenTerms={handleOpenTerms}>{card}</AuthShell>
   );
+
+  if (needsDatabase) {
+    return shell(
+      <Card className="auth-card auth-setup-card w-full gap-g21 rounded-xl p-g21 shadow-xl sm:p-g34">
+        <div className="flex flex-col gap-g8">
+          <CardTitle asChild className="break-words text-xl font-extrabold leading-tight sm:text-2xl"><h1>{t('db_setup.title', 'Connect PostgreSQL')}</h1></CardTitle>
+          <CardDescription>{t('db_setup.subtitle', 'Enter the database this installation will use. The connection is tested and the tables are created before it is saved.')}</CardDescription>
+        </div>
+        {errorAlert}
+        <form onSubmit={(event) => void connectDatabase(event)} className="grid grid-cols-[1fr_6rem] gap-g13" aria-busy={loading}>
+          <Field required>
+            <FieldLabel htmlFor="db-host">{t('db_setup.host', 'Host')}</FieldLabel>
+            <Input id="db-host" required autoComplete="off" spellCheck={false} placeholder="127.0.0.1" value={database.host} onChange={setDb('host')} />
+          </Field>
+          <Field required>
+            <FieldLabel htmlFor="db-port">{t('db_setup.port', 'Port')}</FieldLabel>
+            <Input id="db-port" type="number" required min={1} max={65535} step={1} inputMode="numeric" value={database.port} onChange={setDb('port')} />
+          </Field>
+          <Field required className="col-span-2">
+            <FieldLabel htmlFor="db-user">{t('db_setup.user', 'Username')}</FieldLabel>
+            <Input id="db-user" required autoComplete="off" spellCheck={false} value={database.user} onChange={setDb('user')} />
+          </Field>
+          <PasswordInput className="col-span-2" ids={{ input: 'db-password' }} autoComplete="new-password">
+            <PasswordInputLabel>{t('login.password_label')}</PasswordInputLabel>
+            <PasswordInputControl>
+              <PasswordInputInput value={database.password} onChange={setDb('password')} />
+              <PasswordInputVisibilityTrigger><PasswordInputIndicator /></PasswordInputVisibilityTrigger>
+            </PasswordInputControl>
+          </PasswordInput>
+          <Field required className="col-span-2">
+            <FieldLabel htmlFor="db-name">{t('db_setup.database', 'Database name')}</FieldLabel>
+            <Input id="db-name" required autoComplete="off" spellCheck={false} placeholder="legalio" value={database.database} onChange={setDb('database')} />
+          </Field>
+          <Checkbox className="col-span-2" checked={database.ssl} onCheckedChange={details => setDatabase(prev => ({ ...prev, ssl: details.checked === true }))}>
+            <CheckboxControl /><CheckboxLabel>{t('db_setup.ssl', 'Use SSL (verified certificate)')}</CheckboxLabel><CheckboxHiddenInput />
+          </Checkbox>
+          <Button type="submit" loading={loading} disabled={loading} className="col-span-2 w-full">{t('db_setup.submit', 'Connect database')}</Button>
+        </form>
+      </Card>
+    );
+  }
 
   if (linkToken && !setupMode && invitationState !== 'ready' && invitationState !== 'idle') {
     const checking = invitationState === 'loading';
@@ -219,10 +333,12 @@ export const SignInForm: React.FC<SignInFormProps> = ({ onOpenPrivacyPolicy, onO
     );
   }
 
-  const title = invited ? t('invite.title', 'You’ve been invited to join {org}', { org: invitation.organizationName }) : setupMode ? t('login.setup_title', 'Create your admin account') : isRegister ? t('login.create_account') : t('login.welcome_back', 'Welcome back');
-  const subtitle = invited ? (isRegister
+  const ssoOrg = ssoSlug ? ssoOrgs[0] : undefined;
+  const showSso = !setupMode && !isRegister && !invited && (ssoOrgs.length > 0 || (Boolean(ssoSlug) && ssoChecked));
+  const title = ssoOrg && !invited && !setupMode && !isRegister ? t('sso.signin.org_title', 'Sign in to {org}', { org: ssoOrg.name }) : invited ? t('invite.title', 'You’ve been invited to join {org}', { org: invitation.organizationName }) : setupMode ? t('login.setup_title', 'Setup Legalio Website') : isRegister ? t('login.create_account') : t('login.welcome_back', 'Welcome back');
+  const subtitle = ssoOrg && !invited && !setupMode && !isRegister ? t('sso.signin.org_hint', 'Your organization uses single sign-on. You will be sent to your identity provider and brought back here.') : invited ? (isRegister
     ? t('invite.register_hint', 'Create your account to accept your invitation and get started with your team.')
-    : t('invite.signin_hint', 'Sign in with your existing account to accept your invitation.')) : setupMode ? t('login.setup_subtitle', 'Set your website URL and create the first superuser.') : isRegister ? t('login.fill_form_reg') : t('login.welcome_subtitle', 'Please sign in with your Legalio account');
+    : t('invite.signin_hint', 'Sign in with your existing account to accept your invitation.')) : setupMode ? t('login.setup_subtitle', 'Set your website URL, create the first superuser and connect file storage.') : isRegister ? t('login.fill_form_reg') : t('login.welcome_subtitle', 'Please sign in with your Legalio account');
 
   return shell(
     <Card className={`auth-card ${setupMode ? 'auth-setup-card' : ''} w-full gap-g21 rounded-xl p-g21 shadow-xl sm:p-g34`}>
@@ -231,12 +347,7 @@ export const SignInForm: React.FC<SignInFormProps> = ({ onOpenPrivacyPolicy, onO
         <CardTitle asChild className="break-words text-xl font-extrabold leading-tight sm:text-2xl"><h1>{title}</h1></CardTitle>
         <CardDescription>{subtitle}</CardDescription>
       </div>
-      {error && (
-        <Alert status={isPending ? 'warning' : 'error'}>
-          <AlertIndicator />
-          <AlertContent><AlertDescription className="text-sm">{error}</AlertDescription></AlertContent>
-        </Alert>
-      )}
+      {errorAlert}
       {resetHint && !isRegister && !setupMode && (
         <Alert status="info" role="status">
           <AlertIndicator />
@@ -244,12 +355,33 @@ export const SignInForm: React.FC<SignInFormProps> = ({ onOpenPrivacyPolicy, onO
         </Alert>
       )}
 
-      <form onSubmit={handleSubmit} className="flex flex-col gap-g13" aria-busy={loading}>
+      {showSso && (
+        <div className="flex flex-col gap-g13">
+          {ssoOrgs.length > 0 ? (
+            <div className="flex flex-col gap-g8">
+              {ssoOrgs.map((org) => (
+                <Button key={org.slug} type="button" variant={ssoSlug ? 'default' : 'outline'} className="w-full" onClick={() => startSso(org.slug, email)}>
+                  <KeyRound aria-hidden="true" />{ssoOrgs.length > 1 ? t('sso.signin.continue_org', 'Continue with SSO ({org})', { org: org.name }) : t('sso.signin.continue', 'Continue with SSO')}
+                </Button>
+              ))}
+            </div>
+          ) : (
+            <Alert status="info" role="status">
+              <AlertIndicator />
+              <AlertContent><AlertDescription className="text-sm">{t('sso.signin.not_available', 'Single sign-on is not available for this address. Sign in with your password.')}</AlertDescription></AlertContent>
+            </Alert>
+          )}
+          <div className="flex items-center gap-g8 text-xs text-muted-foreground" aria-hidden="true">
+            <span className="h-px flex-1 bg-border" />{t('sso.signin.divider', 'or')}<span className="h-px flex-1 bg-border" />
+          </div>
+        </div>
+      )}
+
+      <form onSubmit={(event) => void handleSubmit(event)} className={`flex flex-col ${setupMode ? 'gap-[11px]' : 'gap-g13'}`} aria-busy={loading}>
         {setupMode && (
           <Field required>
             <FieldLabel htmlFor="setup-public-url">{t('login.public_url_label', 'Website URL')}</FieldLabel>
-            <Input id="setup-public-url" type="url" required autoComplete="url" value={publicUrl} onChange={e => setPublicUrl(e.target.value)} aria-describedby="setup-public-url-help" />
-            <Text id="setup-public-url-help" size="xs" tone="muted">{t('login.public_url_help', 'Include http:// or https:// and the public port if needed.')}</Text>
+            <Input id="setup-public-url" type="url" required autoComplete="url" value={publicUrl} onChange={e => setPublicUrl(e.target.value)} />
           </Field>
         )}
         {(isRegister || setupMode) && (
@@ -269,6 +401,15 @@ export const SignInForm: React.FC<SignInFormProps> = ({ onOpenPrivacyPolicy, onO
             <PasswordInputVisibilityTrigger><PasswordInputIndicator /></PasswordInputVisibilityTrigger>
           </PasswordInputControl>
         </PasswordInput>
+        {setupMode && (
+          <fieldset aria-labelledby="setup-cos-title" className="mt-g8 flex min-w-0 flex-col gap-[11px] border-t border-border pt-g21">
+            <div className="flex flex-col gap-g5">
+              <p id="setup-cos-title" className="text-sm font-semibold">{t('storage.setup_title', 'File storage')}</p>
+              <Text size="xs" tone="muted">{t('cos_setup.purpose', 'Uploaded files are stored in this bucket. Saving tests the credentials first.')}</Text>
+            </div>
+            <StorageFields idPrefix="setup-storage" values={storage} onChange={patch => setStorage(prev => ({ ...prev, ...patch }))} />
+          </fieldset>
+        )}
         {!isRegister && !setupMode && (
           <div className="flex flex-wrap items-center justify-between gap-g8">
             <Checkbox checked={rememberMe} onCheckedChange={details => setRememberMe(details.checked === true)}>
@@ -283,7 +424,7 @@ export const SignInForm: React.FC<SignInFormProps> = ({ onOpenPrivacyPolicy, onO
             <Input id="signin-invite-code" value={inviteCode} onChange={e => setInviteCode(e.target.value)} maxLength={128} autoComplete="off" spellCheck={false} />
           </Field>
         )}
-        <Button type="submit" loading={loading} disabled={blocked} className="w-full">
+        <Button type="submit" loading={loading} disabled={blocked} className={`w-full ${setupMode ? 'mt-[5px]' : ''}`}>
           {invited ? (isRegister ? t('invite.create_account', 'Create account & continue') : t('invite.sign_in', 'Sign in & continue')) : setupMode ? t('login.setup_submit', 'Create admin account') : isRegister ? t('login.btn_register') : t('login.sign_in_securely', 'Sign in securely')}
         </Button>
       </form>
@@ -303,7 +444,7 @@ export const SignInForm: React.FC<SignInFormProps> = ({ onOpenPrivacyPolicy, onO
 /** Full-page sign-in scene: dark backdrop, product pitch on the major side, the card on the minor side. */
 const AuthShell: React.FC<{ children: React.ReactNode; invitationContext?: boolean; language: Language; setLanguage: (lang: Language) => void; t: (k: string, d?: string, v?: Record<string, unknown>) => string; onOpenPrivacy: (e: React.MouseEvent) => void; onOpenTerms: (e: React.MouseEvent) => void }> = ({ children, invitationContext = false, language, setLanguage, t, onOpenPrivacy, onOpenTerms }) => (
   <main className="auth-backdrop relative isolate flex h-dvh w-full flex-col overflow-x-hidden overflow-y-auto bg-auth-ink text-auth-foreground">
-    <div aria-hidden="true" className="pointer-events-none absolute inset-0 -z-10 overflow-hidden">
+    <div aria-hidden="true" className="pointer-events-none fixed inset-0 -z-10 overflow-hidden">
       <div className="auth-glow-blue absolute -start-g55 -top-g55 size-g233 rounded-full lg:start-g68 lg:top-g89 lg:size-g610" />
       <div className="auth-glow-violet absolute end-0 top-g377 size-g233 rounded-full lg:end-g89 lg:top-g110 lg:size-g377" />
     </div>
@@ -336,7 +477,7 @@ const LanguageSwitcher: React.FC<{ language: Language; setLanguage: (lang: Langu
     {LANGUAGE_OPTIONS.map((option, index) => (
       <React.Fragment key={option.code}>
         {index > 0 && <span aria-hidden="true" className="text-auth-muted/60">/</span>}
-        <Button type="button" variant="link" size="sm" lang={option.htmlLang} aria-pressed={language === option.code} aria-label={option.nativeName} onClick={() => setLanguage(option.code)}
+        <Button type="button" variant="link" size="sm" lang={option.htmlLang} aria-pressed={language === option.code} aria-label={`${option.label} ${option.nativeName}`} onClick={() => setLanguage(option.code)}
           className={`h-auto px-0 text-xs font-semibold no-underline hover:underline ${language === option.code ? 'text-auth-foreground' : 'text-auth-muted/70'} hover:text-auth-foreground`}>
           {option.label}
         </Button>

@@ -105,6 +105,8 @@ export type JenisDokumenContract = 'Master Agreement' | 'Agreement Addendum';
 export interface Contract extends ContractLifecycleFields {
   contract_id: string;
   organizationId?: string;
+  /** Optimistic-concurrency token: send it back with an edit; a stale value is answered with 409 VERSION_CONFLICT. */
+  version?: number;
   document_type?: JenisDokumenContract;
   parent_contract_id?: string;
   parent_contract_number?: string;
@@ -125,6 +127,11 @@ export interface Contract extends ContractLifecycleFields {
   status_approval: ApprovalStatus;
   internal_pic: string;
   contract_file_link?: string;
+  /** Set by a completed signature request (server-written, read-only for clients). */
+  signed_file_link?: string;
+  signed_file_name?: string;
+  signed_at?: string;
+  signature_request_id?: string;
   fileName?: string;
   internal_notes?: string;
   changed_fields?: string[];
@@ -321,17 +328,8 @@ export interface UserSession {
   platformRole?: 'user' | 'superuser';
 }
 
-export interface GoogleSheetsConfig {
-  spreadsheetId?: string;
-  masterSpreadsheetId?: string;
-  masterSpreadsheetUrl?: string;
-  driveFolderId: string;
-  isConnected: boolean;
-  lastSyncTime?: string;
-  autoSync: boolean;
-  accessToken?: string;
-  refreshToken?: string;
-  isLocked?: boolean;
+/** The platform provider settings an administrator edits: notification recipients, AI model and SMTP relay. */
+export interface PlatformProviderConfig {
   notificationEmails?: string;
   legalNotificationEmail?: string;
   financeNotificationEmail?: string;
@@ -384,6 +382,19 @@ export interface AnalyzedClause {
   identifiedRisk: string;
   recommendedRedline: string;
   legalRationale: string;
+  /** Contract redlining (pillar engine) only: P1 financial … P5 drafting and metadata. */
+  pillar?: 'P1' | 'P2' | 'P3' | 'P4' | 'P5';
+  /** Contract redlining only: base severity 0–100 from the model, and after the stance adjustment. */
+  severityScore?: number;
+  adjustedScore?: number;
+  stance?: 'ADVERSE' | 'NEUTRAL' | 'FAVORABLE';
+}
+
+export interface PillarScore {
+  pillar: 'P1' | 'P2' | 'P3' | 'P4' | 'P5';
+  score: number;
+  weight: number;
+  findings: number;
 }
 
 export interface ComplianceItem {
@@ -399,5 +410,11 @@ export interface RedlineAnalysisData {
   keyFindings: string[];
   analyzedClauses: AnalyzedClause[];
   complianceChecklist: ComplianceItem[];
+  /** Industry rules the review judged irrelevant to this relationship, with why; they do not count toward the score. */
+  notApplicableRules?: Array<{ rule: string; reason: string }>;
+  /** The model's own score before the server recomputed it from the severities (kept for reference). */
+  aiRiskScore?: number | null;
+  /** Contract redlining only: per-pillar scores and the weights used for the composite. */
+  pillarBreakdown?: PillarScore[];
   analyzed_at?: string;
 }

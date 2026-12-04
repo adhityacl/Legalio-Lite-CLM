@@ -1,6 +1,6 @@
 import { ModalFrame } from './ui/modal-frame';
 import { AlphabeticalSelect } from './ui/alphabetical-select';
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { LANGUAGE_OPTIONS, useLanguage, type Language } from '../context/LanguageContext';
 import { useConfirm } from '../context/ConfirmDialogContext';
 import { AlertCircle, Check, Download, Edit2, FileSpreadsheet, Languages, RotateCcw, Search, Sparkles, Upload, X } from 'lucide-react';
@@ -18,6 +18,7 @@ import { Alert, AlertContent, AlertDescription, AlertIndicator } from '@legalio/
 import { FileUpload, FileUploadHiddenInput, FileUploadTrigger } from '@legalio/ui-components/file-upload';
 import { Editable, EditableArea, EditableContext, EditableControl, EditableEditTrigger, EditableInput, EditablePreview, EditableSubmitTrigger } from '@legalio/ui-components/editable';
 import { Text } from '@legalio/ui-components/text';
+import { voidHandler } from '@legalio/shared/voidHandler';
 interface UITextManagerModalProps {
   isOpen?: boolean;
   onClose: () => void;
@@ -28,7 +29,7 @@ const BADGE = 'text-xs font-normal px-g13 py-g2 rounded-full border inline-flex 
 
 /** Built-in and customised UI texts in every language, with inline editing and CSV round-trip. */
 export const UITextManagerModal: React.FC<UITextManagerModalProps> = ({ isOpen = true, onClose }) => {
-  const { t, translations, customTranslations, exportToCSV, importFromCSV, resetCustomTranslations, updateSingleTranslation, translationsBusy, translationsError } =
+  const { t, translations, loadAllLanguages, customTranslations, exportToCSV, importFromCSV, resetCustomTranslations, updateSingleTranslation, translationsBusy, translationsError } =
     useLanguage();
   const confirmDialog = useConfirm();
   const [searchTerm, setSearchTerm] = useState('');
@@ -38,6 +39,10 @@ export const UITextManagerModal: React.FC<UITextManagerModalProps> = ({ isOpen =
   const [rowsPerPage, setRowsPerPage] = useState(5);
   // FileUpload keeps accepted files; remount after each import so the same CSV can be chosen again.
   const [importKey, setImportKey] = useState(0);
+
+  useEffect(() => {
+    if (isOpen) void loadAllLanguages();
+  }, [isOpen, loadAllLanguages]);
 
   if (!isOpen) return null;
 
@@ -171,7 +176,7 @@ export const UITextManagerModal: React.FC<UITextManagerModalProps> = ({ isOpen =
           <div className="flex flex-wrap items-center gap-g8">
             <Button variant="outline"
               type="button"
-              onClick={exportToCSV}
+              onClick={voidHandler(exportToCSV)}
               disabled={translationsBusy}
             >
               <Download className="w-g16 h-g16 text-accent-foreground" aria-hidden />
@@ -189,7 +194,7 @@ export const UITextManagerModal: React.FC<UITextManagerModalProps> = ({ isOpen =
             {totalCustomCount > 0 && (
               <Button variant="destructive"
                 type="button"
-                onClick={handleReset}
+                onClick={voidHandler(handleReset)}
                 disabled={translationsBusy}
               >
                 <RotateCcw className="size-g16" aria-hidden="true" />

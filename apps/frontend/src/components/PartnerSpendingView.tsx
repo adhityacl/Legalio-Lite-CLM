@@ -1,7 +1,8 @@
 import { TableViewMenu, TableViewOption } from './ui/table-view-menu';
 import { useRowsPerPage } from '../lib/tablePreferences';
 import { BulkSelectionBar } from './ui/bulk-selection-bar';
-import { deleteRecords } from '../lib/bulkDelete';
+import { spendingsApi } from '../api/spendings';
+import { errorMessage as apiErrorMessage, isApiError } from '../api/client';
 import { downloadCsv } from '../lib/csv';
 import { AlphabeticalSelect } from './ui/alphabetical-select';
 import { formatBusinessDate } from '../lib/displayDate';
@@ -59,6 +60,10 @@ import {
   ResponsiveContainer,
 } from 'recharts';
 import { useLanguage } from '../context/LanguageContext';
+import { useServerList } from '../lib/useServerList';
+import { useRecordLookup } from '../lib/useRecordLookup';
+import { useFacets } from '../features/aggregates/useAggregates';
+import { useSnapshotDemand, useWorkspace } from '../features/workspace/WorkspaceContext';
 import { useConfirm } from '../context/ConfirmDialogContext';
 import { useAlertToast } from '../context/AlertToastContext';
 import { useAuth } from '../context/AuthContext';
@@ -68,7 +73,6 @@ import {
   canCreateContract,
   canDeletePartner,
 } from '../lib/rbacScoping';
-import { getCachedAccessToken } from '../lib/googleAuthService';
 import { SUPPORTED_CURRENCIES, currencyMinorUnits, currencyLabel, formatMoney, getDefaultUsdRate, getHistoricalUsdRate, fetchHistoricalRate, getActiveFormattingLocale } from '@legalio/shared/currencyUtils';
 import { formatInvoiceFileName, formatBillingFileName } from '@legalio/shared/fileNaming';
 import { DateInput } from './DateInput';
@@ -120,16 +124,19 @@ const CHECK_TEXT: Record<string, string> = {
   ahead_of_schedule: 'Billing is {value} points ahead of the service order period',
 };
 
+const SPENDING_SORT_KEYS: Record<string, string> = {
+  invoice_no: 'invoice_number', vendor: 'vendor_name', invoice_month: 'invoice_month', amount: 'total_amount_usd', invoice_date: 'invoice_date', attachment: 'attachment',
+};
+const SPENDING_FILTERS = ['year', 'vendor_name', 'month'] as const;
+
 interface PartnerSpendingViewProps {
+  /** Reference data for the invoice form and its checks; loaded only while the form is open. The table reads its page from the server. */
   partners: Partner[];
   spendings: PartnerSpending[];
   /** For linking an invoice to a service order and checking it against contracts. */
   contracts: Contract[];
   ios: InsertionOrder[];
   onRefreshData: () => void;
-  userEmail?: string;
-  userName?: string;
-  userRole?: string;
   openSpendingId?: string;
   onSpendingOpened?: () => void;
 }
@@ -140,9 +147,6 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
   contracts,
   ios,
   onRefreshData,
-  userEmail,
-  userName,
-  userRole,
   openSpendingId,
   onSpendingOpened,
 }) => {
@@ -152,12 +156,20 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
   const showAlert = useAlertToast();
   const { user } = useAuth();
 
-  const [searchTerm, setSearchTerm] = useState('');
-  const [selectedYear, setSelectedYear] = useState<string>('ALL');
-  const [selectedVendorFilter, setSelectedVendorFilter] = useState<string>('ALL');
-  const [selectedMonthFilter, setSelectedMonthFilter] = useState<string>('ALL');
-
   const [showModal, setShowModal] = useState(false);
+  useSnapshotDemand(showModal);
+  const { workspaceLoading: referenceLoading } = useWorkspace();
+  const [rowsPerPage, setRowsPerPage] = useRowsPerPage('partner_spending');
+  const list = useServerList<PartnerSpending>({
+    entity: 'spendings', path: '/partner-spendings', pageSize: rowsPerPage, filterKeys: SPENDING_FILTERS,
+    toApiSort: (field) => SPENDING_SORT_KEYS[field] ?? null,
+  });
+  const { state: listState } = list;
+  const searchTerm = list.searchInput;
+  const selectedYear = listState.filters.year ?? 'ALL';
+  const selectedVendorFilter = listState.filters.vendor_name ?? 'ALL';
+  const selectedMonthFilter = listState.filters.month ?? 'ALL';
+  const facets = useFacets();
 
   const [editingSpending, setEditingSpending] = useState<PartnerSpending | null>(null);
 
@@ -227,7 +239,7 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
   };
 
   const handleDelete = (id: string) => {
-    handleDeleteClick(id);
+    void handleDeleteClick(id);
   };
 
   const handleVendorSelect = (name: string, id?: string) => {
@@ -299,32 +311,7 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
     setErrorMessage('');
     setParseSuccessMsg(null);
     try {
-      let response: Response;
-      if (invoiceFileObj.rawFile) {
-        const formData = new FormData();
-        formData.append('file', invoiceFileObj.rawFile);
-        response = await fetch('/api/spendings/parse', {
-          method: 'POST',
-          body: formData,
-        });
-      } else {
-        response = await fetch('/api/spendings/parse', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pdfBase64: invoiceFileObj.fileData }),
-        });
-      }
-      const contentType = response.headers.get('content-type');
-      let result;
-      if (contentType && contentType.includes('application/json')) {
-        result = await response.json();
-      } else {
-        const text = await response.text();
-        throw new Error(text && text.trim().startsWith('<') ? t('spending.koneksi_ai_server_timeout_atau_sibuk', 'Koneksi AI Server timeout atau sibuk. Silakan coba kembali beberapa saat lagi.') : (text || t('spending.gagal_mengekstrak_dokumen_invoice', 'Gagal mengekstrak dokumen invoice.')));
-      }
-      if (!response.ok) {
-        throw new Error(result.error || t('spending.gagal_mengekstrak_dokumen_invoice', 'Gagal mengekstrak dokumen invoice.'));
-      }
+      const result = await spendingsApi.parse(invoiceFileObj.rawFile ?? { pdfBase64: invoiceFileObj.fileData });
       if (result.success && result.data) {
         const p = result.data;
         if (p.invoice_number) setFormInvoiceNumber(p.invoice_number);
@@ -373,8 +360,9 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
           setParseSuccessMsg(t('spending.parse_success', 'Invoice data filled by AI. Review before saving.'));
         }
       }
-    } catch (err: any) {
-      setErrorMessage(err.message || 'Terjadi kesalahan saat parsing invoice.');
+    } catch (err) {
+      // An error page instead of JSON (gateway timeout) reads as a busy AI server.
+      setErrorMessage(apiErrorMessage(err, t('spending.koneksi_ai_server_timeout_atau_sibuk', 'Koneksi AI Server timeout atau sibuk. Silakan coba kembali beberapa saat lagi.')));
     } finally {
       setIsParsing(false);
     }
@@ -405,9 +393,6 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
     setIsSubmitting(true);
     try {
       const isEdit = Boolean(editingSpending && editingSpending.id);
-      const url = isEdit ? `/api/partner-spendings/${editingSpending!.id}` : '/api/partner-spendings';
-      const method = isEdit ? 'PUT' : 'POST';
-
       const payload = {
         vendor_id: formVendorId || undefined,
         vendor_name: formVendorName,
@@ -428,26 +413,16 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
         io_id: formIoId || undefined,
         billed_quantity: formBilledQty === '' ? undefined : Number(formBilledQty),
         ...(redline && { redline_analysis: redline.analysis, redline_analyzed_at: redline.at }),
-        userEmail,
-        userName,
-        userRole,
       };
 
-      const res = await fetch(url, {
-        method,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-
-      if (!res.ok) {
-        const data = await res.json();
-        throw new Error(allocationMessages[data.allocation_error as keyof typeof allocationMessages] || data.error || t('spending.terjadi_kesalahan_saat_menyimpan_data_spending', 'Terjadi kesalahan saat menyimpan data spending.'));
-      }
+      if (isEdit) await spendingsApi.update(editingSpending!.id, payload as any);
+      else await spendingsApi.create(payload as any);
 
       onRefreshData();
       setShowModal(false);
-    } catch (err: any) {
-      setErrorMessage(err.message || 'Gagal menyimpan data spending.');
+    } catch (err) {
+      const allocationError = isApiError(err) ? (err.body.allocation_error as keyof typeof allocationMessages | undefined) : undefined;
+      setErrorMessage((allocationError && allocationMessages[allocationError]) || apiErrorMessage(err, t('spending.terjadi_kesalahan_saat_menyimpan_data_spending', 'Terjadi kesalahan saat menyimpan data spending.')));
     } finally {
       setIsSubmitting(false);
     }
@@ -465,7 +440,7 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
       if (isMounted && res.rate) {
         setHistoricalRate(res.rate);
       }
-    });
+    }).catch(() => undefined);
     return () => { isMounted = false; };
   }, [formCurrency, formInvoiceDate]);
 
@@ -476,166 +451,33 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
   useEffect(() => {
     const fetchRates = async () => {
       try {
-        const token = getCachedAccessToken();
-        const headers: Record<string, string> = {};
-        if (token) headers['x-google-access-token'] = token;
-        const res = await fetch('/api/exchange-rates', { headers, cache: 'no-store' });
-        if (res.ok) {
-           const data = await res.json();
-           setExchangeRates(data);
-        }
+        setExchangeRates(await spendingsApi.exchangeRates());
       } catch (err) {
         console.error("Failed to fetch exchange rates:", err);
       }
     };
-    fetchRates();
+    void fetchRates();
   }, []);
 
   const availableYears = useMemo(() => {
-    const years = new Set<string>();
-    spendings.forEach((s) => {
-      let hasMonthYear = false;
-      if (s.invoice_month && s.invoice_month.length > 0) {
-        s.invoice_month.forEach((m) => {
-          const parsedList = parseAllMonths(m);
-          parsedList.forEach((p) => {
-            if (p.year) {
-              years.add(p.year);
-              hasMonthYear = true;
-            }
-          });
-        });
-      }
-      if (!hasMonthYear && s.invoice_date && s.invoice_date.length >= 4) {
-        const y = s.invoice_date.startsWith('20') ? s.invoice_date.slice(0, 4) : s.invoice_date.slice(-4);
-        if (/^\d{4}$/.test(y)) years.add(y);
-      }
-    });
-    if (years.size === 0) years.add(new Date().getFullYear().toString());
-    return Array.from(years).sort().reverse();
-  }, [spendings]);
-
-  const filteredSpendings = useMemo(() => {
-    return spendings.filter((s) => {
-      // 1. Department Scoping & RBAC restriction (based on internal PIC of partner)
-      if (!canViewSpending(s, partners, user)) {
-        return false;
-      }
-
-      const matchSearch =
-        (s.id && s.id.toLowerCase().includes(searchTerm.toLowerCase())) ||
-        s.invoice_number.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        s.vendor_name.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        (s.invoice_description && s.invoice_description.toLowerCase().includes(searchTerm.toLowerCase())) ||
-        (s.bank_name && s.bank_name.toLowerCase().includes(searchTerm.toLowerCase()));
-
-      const matchVendor =
-        selectedVendorFilter === 'ALL' || s.vendor_name.toLowerCase() === selectedVendorFilter.toLowerCase();
-
-      // Collect all parsed month info for this spending record
-      const parsedMonths: ReturnType<typeof parseAllMonths> = [];
-      if (s.invoice_month && s.invoice_month.length > 0) {
-        s.invoice_month.forEach((m) => {
-          const parsedList = parseAllMonths(m);
-          parsedList.forEach((p) => parsedMonths.push(p));
-        });
-      } else if (s.invoice_date) {
-        const parsed = parseMonthStr(s.invoice_date);
-        if (parsed) parsedMonths.push(parsed);
-      }
-
-      let matchYear = true;
-      if (selectedYear !== 'ALL') {
-        const itemYears = new Set<string>();
-        parsedMonths.forEach((p) => itemYears.add(p.year));
-        if (s.invoice_date && s.invoice_date.length >= 4) {
-          const y = s.invoice_date.startsWith('20') ? s.invoice_date.slice(0, 4) : s.invoice_date.slice(-4);
-          if (/^\d{4}$/.test(y)) itemYears.add(y);
-        }
-        matchYear = itemYears.has(selectedYear);
-      }
-
-      let matchMonth = true;
-      if (selectedMonthFilter !== 'ALL') {
-        const itemMonths = new Set<string>();
-        parsedMonths.forEach((p) => {
-          if (selectedYear === 'ALL' || p.year === selectedYear) {
-            itemMonths.add(p.month);
-            itemMonths.add(p.monthShort);
-          }
-        });
-        matchMonth = itemMonths.has(selectedMonthFilter);
-      }
-
-      return matchSearch && matchVendor && matchYear && matchMonth;
-    });
-  }, [spendings, partners, user, searchTerm, selectedVendorFilter, selectedYear, selectedMonthFilter]);
+    const years = facets.data?.spendingYears ?? [];
+    return years.length ? years : [new Date().getFullYear().toString()];
+  }, [facets.data?.spendingYears]);
 
   type SortField = 'invoice_no' | 'vendor' | 'invoice_month' | 'amount' | 'invoice_date' | 'attachment';
-  type SortOrder = 'asc' | 'desc';
-
-  const [sortField, setSortField] = useState<SortField | null>(null);
-  const [sortOrder, setSortOrder] = useState<SortOrder>('asc');
-
-  const handleSort = (field: SortField) => {
-    if (sortField === field) {
-      if (sortOrder === 'asc') {
-        setSortOrder('desc');
-      } else {
-        setSortField(null);
-        setSortOrder('asc');
-      }
-    } else {
-      setSortField(field);
-      setSortOrder('asc');
-    }
-  };
-
-  const sortedSpendings = useMemo(() => {
-    if (!sortField) return filteredSpendings;
-    return [...filteredSpendings].sort((a, b) => {
-      let comparison = 0;
-      if (sortField === 'invoice_no') {
-        comparison = (a.invoice_number || '').localeCompare(b.invoice_number || '', undefined, { numeric: true, sensitivity: 'base' });
-      } else if (sortField === 'vendor') {
-        comparison = (a.vendor_name || '').localeCompare(b.vendor_name || '', undefined, { sensitivity: 'base' });
-      } else if (sortField === 'invoice_month') {
-        const getEarliestMonthDate = (item: PartnerSpending) => {
-          if (item.invoice_month && item.invoice_month.length > 0) {
-            const dates = item.invoice_month
-              .flatMap((m) => parseAllMonths(m).map((p) => p.endOfMonthDate))
-              .filter(Boolean)
-              .sort();
-            if (dates.length > 0) return dates[0];
-          }
-          return item.invoice_date || '';
-        };
-        const dateA = getEarliestMonthDate(a);
-        const dateB = getEarliestMonthDate(b);
-        comparison = dateA.localeCompare(dateB);
-      } else if (sortField === 'invoice_date') {
-        const dateA = a.invoice_date || '';
-        const dateB = b.invoice_date || '';
-        comparison = dateA.localeCompare(dateB);
-      } else if (sortField === 'amount') {
-        const amtA = Number(a.total_amount_usd !== undefined && a.total_amount_usd !== null ? a.total_amount_usd : a.total_amount || 0);
-        const amtB = Number(b.total_amount_usd !== undefined && b.total_amount_usd !== null ? b.total_amount_usd : b.total_amount || 0);
-        comparison = amtA - amtB;
-      }
-
-      return sortOrder === 'asc' ? comparison : -comparison;
-    });
-  }, [filteredSpendings, sortField, sortOrder]);
+  const sortField = listState.sort as SortField | null;
+  const sortOrder = listState.dir;
+  const handleSort = (field: SortField) => list.toggleSort(field);
+  const sortedSpendings = list.items;
 
   const handleDeleteClick = async (id: string) => {
     const ok = await confirmDialog({ description: t('spending.hapus_data_spending_ini', 'Hapus data spending ini?'), tone: 'danger', confirmLabel: t('io.action_delete', 'Hapus') });
     if (!ok) return;
     try {
-      const res = await fetch(`/api/partner-spendings/${id}?userEmail=${encodeURIComponent(userEmail || '')}&userName=${encodeURIComponent(userName || '')}&userRole=${encodeURIComponent(userRole || '')}`, { method: 'DELETE' });
-      if (!res.ok) throw new Error(t('spending.gagal_menghapus', 'Gagal menghapus'));
+      await spendingsApi.remove(id);
       onRefreshData();
     } catch (e) {
-      showAlert({ title: t('spending.gagal_menghapus_data_spending', 'Gagal menghapus data spending'), description: (e as Error).message, variant: 'destructive' });
+      showAlert({ title: t('spending.gagal_menghapus_data_spending', 'Gagal menghapus data spending'), description: apiErrorMessage(e, t('spending.gagal_menghapus', 'Gagal menghapus')), variant: 'destructive' });
     }
   };
 
@@ -648,7 +490,7 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
       confirmLabel: t('io.action_delete', 'Hapus'),
     });
     if (!ok) return;
-    const failed = await deleteRecords('/api/partner-spendings', targets, { userEmail, userName, userRole });
+    const failed = await spendingsApi.removeMany(targets);
     onRefreshData();
     if (failed.length > 0) {
       showAlert({ title: t('bulk.delete_failed_title', 'Sebagian gagal dihapus'), description: t('bulk.delete_failed_message', '{failed} dari {total} gagal dihapus.', { failed: failed.length, total: targets.length }), variant: 'destructive' });
@@ -717,21 +559,23 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
     </TableColumnHeader>
   );
 
-  const [currentPage, setCurrentPage] = useState(1);
-  const [rowsPerPage, setRowsPerPage] = useRowsPerPage('partner_spending');
+  const currentPage = listState.page;
   const [selectedRows, setSelectedRows] = useState<string[]>([]);
+  // A selection belongs to the page, search and filters it was made on: leaving them clears it, so "delete selected" never reaches rows that are no longer shown.
+  useEffect(() => { setSelectedRows([]); }, [listState]);
+  const opened = useRecordLookup<PartnerSpending>('spendings', '/partner-spendings', 'id', openSpendingId);
   useEffect(() => {
-    if (!openSpendingId) return;
-    const spending = spendings.find(item => item.id === openSpendingId);
-    if (spending && hasPermission('document.view') && canViewSpending(spending, partners, user)) {
-      setSearchTerm(spending.invoice_number || spending.vendor_name);
-      setSelectedVendorFilter(spending.vendor_name);
-      setSelectedYear('ALL');
-      setSelectedMonthFilter('ALL');
-      setCurrentPage(1);
+    if (!openSpendingId || opened.isLoading) return;
+    const spending = opened.data;
+    if (spending && hasPermission('document.view')) {
+      // Narrow the table to the opened invoice's vendor and number (what the user was sent here to see).
+      list.reset();
+      list.setSearch(spending.invoice_number || spending.vendor_name);
+      list.setFilter('vendor_name', spending.vendor_name);
     }
     onSpendingOpened?.();
-  }, [openSpendingId, spendings, partners, user, hasPermission, onSpendingOpened]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openSpendingId, opened.data, opened.isLoading, hasPermission, onSpendingOpened]);
 
   const handleSelectAll = (checked: boolean) => {
     if (checked) setSelectedRows(sortedSpendings.map(item => item.id || ''));
@@ -742,10 +586,8 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
     setSelectedRows(prev => prev.includes(id) ? prev.filter(r => r !== id) : [...prev, id]);
   };
 
-  const totalPages = Math.ceil(sortedSpendings.length / rowsPerPage);
-  const indexOfLast = currentPage * rowsPerPage;
-  const indexOfFirst = indexOfLast - rowsPerPage;
-  const currentSpendings = sortedSpendings.slice(indexOfFirst, indexOfLast);
+  const totalPages = list.pageCount;
+  const currentSpendings = sortedSpendings;
 
   const [visibleColumns, setVisibleColumns] = useState<Record<string, boolean>>({
     invoice_no: true,
@@ -776,7 +618,7 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
 
   if (showModal) {
     return (
-    <form onSubmit={handleSubmit} className="w-full min-w-0 space-y-g21" aria-labelledby="spending-form-heading">
+    <form onSubmit={(event) => void handleSubmit(event)} className="w-full min-w-0 space-y-g21" aria-labelledby="spending-form-heading">
       <div className="flex flex-wrap items-center justify-between gap-g13">
         <Heading as="h2" size="md" weight="semibold" id="spending-form-heading">
           {editingSpending ? t('spending.modal_edit_title', 'Edit Data Spending') : t('spending.form_title', 'Input Data Spending')}
@@ -797,7 +639,7 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
                           const partner = partners.find(p => p.partner_id === e.target.value);
                           handleVendorSelect(partner?.partner_name || e.target.value, partner?.partner_id);
                         }}>
-                          <option value="">{t('spending.vendor_select_ph', '-- Pilih Partner / Vendor --')}</option>
+                          <option value="">{referenceLoading ? t('spending.loading_reference', 'Memuat daftar partner...') : t('spending.vendor_select_ph', '-- Pilih Partner / Vendor --')}</option>
                           {partners.map(p => <option key={p.partner_id} value={p.partner_id}>{p.partner_name} ({p.partner_id})</option>)}
                           {formVendorName && !partners.some(p => p.partner_id === formVendorId || p.partner_name === formVendorName) && <option value={formVendorId || formVendorName}>{formVendorName}</option>}
                         </AlphabeticalSelect>
@@ -916,7 +758,7 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
                             <FileUploadHiddenInput />
                           </FileUpload>
                           {!fileObj && existingUrl && <Button asChild variant="link" className="break-all"><a href={existingUrl} target="_blank" rel="noopener noreferrer">{existingName}</a></Button>}
-                          {kind === 'invoice' && fileObj && <Button variant="secondary" type="button" disabled={formBusy} onClick={handleParseSpending} className="self-start">
+                          {kind === 'invoice' && fileObj && <Button variant="secondary" type="button" disabled={formBusy} onClick={() => void handleParseSpending()} className="self-start">
                             {isParsing && <Spinner size="sm" decorative />}
                             {isParsing ? t('spending.mengekstrak', 'Mengekstrak...') : t('partners.parse_file', 'Parse File')}
                           </Button>}
@@ -1037,8 +879,7 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
               aria-label={t('ui.search')}
               value={searchTerm}
               onChange={(e) => {
-                setSearchTerm(e.target.value);
-                setCurrentPage(1);
+                list.setSearch(e.target.value);
               }}
             />
           </InputGroup>
@@ -1048,8 +889,7 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
             aria-label={t('ui.filter_year')}
               value={selectedYear}
             onChange={(e) => {
-              setSelectedYear(e.target.value);
-              setCurrentPage(1);
+              list.setFilter('year', e.target.value);
             }}
             className="w-full" controlProps={{ className: "flex-1 min-w-g144" }}
           >
@@ -1064,13 +904,12 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
             aria-label={t('ui.filter_partner')}
               value={selectedVendorFilter}
             onChange={(e) => {
-              setSelectedVendorFilter(e.target.value);
-              setCurrentPage(1);
+              list.setFilter('vendor_name', e.target.value);
             }}
             className="w-full" controlProps={{ className: "flex-1 min-w-g144" }}
           >
             <option value="ALL">{t('spending.all_vendors', 'Semua Partner')}</option>
-            {Array.from(new Set(spendings.map(s => s.vendor_name).filter(Boolean))).sort().map(vendor => (
+            {(facets.data?.vendors ?? []).map(vendor => (
               <option key={vendor} value={vendor}>{vendor}</option>
             ))}
           </AlphabeticalSelect>
@@ -1080,8 +919,7 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
             aria-label={t('ui.filter_month')}
               value={selectedMonthFilter}
             onChange={(e) => {
-              setSelectedMonthFilter(e.target.value);
-              setCurrentPage(1);
+              list.setFilter('month', e.target.value);
             }}
             className="w-full" controlProps={{ className: "flex-1 min-w-g144" }}
           >
@@ -1129,7 +967,7 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
         />
       )}
       <Card className="overflow-hidden">
-        <FilterSummary filters={[{ label: t('ui.search'), value: searchTerm, active: Boolean(searchTerm) }, { label: t('ui.filter_year'), value: selectedYear, active: selectedYear !== 'ALL' }, { label: t('ui.filter_partner'), value: selectedVendorFilter, active: selectedVendorFilter !== 'ALL' }, { label: t('ui.filter_month'), value: selectedMonthFilter, active: selectedMonthFilter !== 'ALL' }]} onReset={() => { setSearchTerm(''); setSelectedYear('ALL'); setSelectedVendorFilter('ALL'); setSelectedMonthFilter('ALL'); }} />
+        <FilterSummary filters={[{ label: t('ui.search'), value: searchTerm, active: Boolean(searchTerm) }, { label: t('ui.filter_year'), value: selectedYear, active: selectedYear !== 'ALL' }, { label: t('ui.filter_partner'), value: selectedVendorFilter, active: selectedVendorFilter !== 'ALL' }, { label: t('ui.filter_month'), value: selectedMonthFilter, active: selectedMonthFilter !== 'ALL' }]} onReset={list.reset} />
         <Text size="xs" tone="muted" className="px-g13 py-g8 md:hidden">{t('ui.scroll_table')}</Text>
         <TableScrollArea role="region" tabIndex={0} aria-label={t('ui.scroll_table')}>
           <Table>
@@ -1137,7 +975,7 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
               <TableRow>
                 <TableColumnHeader scope="col" className="w-g42">
                   <div className="flex items-center justify-start">
-                    <Checkbox aria-label={t('spending.pilih_semua_spending', 'Pilih semua spending')} checked={selectedRows.length > 0 && selectedRows.length === sortedSpendings.length} onCheckedChange={(details) => handleSelectAll(details.checked === true)}><CheckboxControl /><CheckboxHiddenInput /></Checkbox>
+                    <Checkbox aria-label={t('spending.pilih_semua_spending', 'Pilih semua spending')} checked={sortedSpendings.length > 0 && sortedSpendings.every((item) => selectedRows.includes(item.id || ''))} onCheckedChange={(details) => handleSelectAll(details.checked === true)}><CheckboxControl /><CheckboxHiddenInput /></Checkbox>
                   </div>
                 </TableColumnHeader>
                 {visibleColumns.invoice_no && renderSortHeader(t('spending.col_invoice_no', 'No. Invoice'), 'invoice_no')}
@@ -1283,10 +1121,10 @@ export const PartnerSpendingView: React.FC<PartnerSpendingViewProps> = ({
           currentPage={currentPage}
           totalPages={totalPages}
           rowsPerPage={rowsPerPage}
-          onPageChange={setCurrentPage}
+          onPageChange={list.setPage}
           onRowsPerPageChange={(size) => {
             setRowsPerPage(size);
-            setCurrentPage(1);
+            list.setPage(1);
           }}
         />
       </Card>

@@ -6,11 +6,11 @@
  * Guards run before any lazy view mounts or loads data.
  */
 export const OPERATIONAL_TABS = [
-  'dashboard', 'hierarchy', 'contracts', 'create-contract', 'document-approval', 'ios', 'io', 'partners',
+  'dashboard', 'hierarchy', 'contracts', 'obligations', 'clauses', 'create-contract', 'document-approval', 'ios', 'io', 'partners',
   'partner-evaluation', 'partner-spending', 'notifikasi', 'bulk-import', 'privacy', 'terms',
 ] as const;
 
-export const SETTINGS_TABS = ['settings-organization', 'settings-access'] as const;
+export const SETTINGS_TABS = ['settings-organization', 'settings-access', 'settings-data'] as const;
 export type SettingsTabId = (typeof SETTINGS_TABS)[number];
 
 import { SYSTEM_SUBMENUS, SYSTEM_TABS } from '@legalio/shared/systemConsole';
@@ -36,12 +36,14 @@ export type RouteDecision =
 export function defaultSettingsTab(ctx: RouteContext): SettingsTabId | null {
   if (ctx.can('tenant.settings.read')) return 'settings-organization';
   if (ctx.can('tenant.member.read')) return 'settings-access';
+  if (ctx.can('tenant.data.export')) return 'settings-data';
   return null;
 }
 
 const SETTINGS_PERMISSION: Record<SettingsTabId, string> = {
   'settings-organization': 'tenant.settings.read',
   'settings-access': 'tenant.member.read',
+  'settings-data': 'tenant.data.export',
 };
 
 /**
@@ -81,15 +83,20 @@ export function resolveRoute(tab: string, ctx: RouteContext): RouteDecision {
     }
     case 'settings-ai':
       return ctx.isPlatformAdmin ? { kind: 'redirect', tab: 'admin-system-ai' } : { kind: 'denied' };
-    case 'settings-security':
-      return ctx.isPlatformAdmin ? { kind: 'redirect', tab: 'admin-system-database' } : { kind: 'denied' };
     case 'settings-language':
       return ctx.isPlatformAdmin ? { kind: 'redirect', tab: 'admin-system-ui-texts' } : { kind: 'denied' };
-    // The Design System catalog page was removed; old links land on the System Console dashboard.
+    // Removed pages (Design System catalog, SQLite database and backups); old links land on the System Console dashboard.
     case 'admin-system-design-system':
+    case 'admin-system-database':
+    case 'admin-system-backups':
+    case 'settings-security':
       return ctx.isPlatformAdmin ? { kind: 'redirect', tab: 'admin-system-dashboard' } : { kind: 'denied' };
+    // The Google pages were removed; file storage (Tencent COS) now lives under Storage.
+    case 'admin-system-google':
+    case 'admin-system-google-drive':
+    case 'admin-system-google-credentials':
     case 'admin-system-settings':
-      return ctx.isPlatformAdmin ? { kind: 'redirect', tab: 'admin-system-google' } : { kind: 'denied' };
+      return ctx.isPlatformAdmin ? { kind: 'redirect', tab: 'admin-system-storage' } : { kind: 'denied' };
     case 'admin-organization-dashboard':
     case 'admin-organization-users':
     case 'admin-organization-teams':

@@ -3,6 +3,7 @@ import React, { useEffect, useId, useState } from 'react';
 import { ShieldAlert, Trash2 } from 'lucide-react';
 import { useLanguage } from '../../context/LanguageContext';
 import { useTenantSettings } from '../../context/TenantSettingsContext';
+import { api } from '@legalio/shared/apiClient';
 import { localize } from '@legalio/shared/policy';
 import { Button } from '@legalio/ui-components/button';
 
@@ -62,17 +63,11 @@ export const ResetWorkspaceDialog: React.FC<ResetWorkspaceDialogProps> = ({ open
     if (!canSubmit) return;
     setStatus({ kind: 'running' });
     try {
-      const res = await fetch('/api/admin/reset-database', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          confirmKeyword: confirmText.trim(),
-          mode,
-          organization: mode === 'empty' ? { name: name.trim(), countryCode, industry, language } : undefined,
-        }),
+      const data = await api.post<{ message?: string; defaultOrgId?: string }>('/admin/reset-database', {
+        confirmKeyword: confirmText.trim(),
+        mode,
+        organization: mode === 'empty' ? { name: name.trim(), countryCode, industry, language } : undefined,
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data?.message || data?.error || `HTTP ${res.status}`);
       onDone(data.message || '', data.defaultOrgId || '');
     } catch (err: any) {
       setStatus({ kind: 'error', message: err?.message || String(err) });
@@ -95,7 +90,7 @@ export const ResetWorkspaceDialog: React.FC<ResetWorkspaceDialogProps> = ({ open
             <DialogDescription className="text-status-danger">{t('settings.reset_modal_warning', 'This action is permanent and cannot be undone.')}</DialogDescription>
           </DialogHeader>
 
-          <form onSubmit={submit} noValidate aria-busy={status.kind === 'running'} className="flex min-h-0 flex-1 flex-col">
+          <form onSubmit={(event) => void submit(event)} noValidate aria-busy={status.kind === 'running'} className="flex min-h-0 flex-1 flex-col">
             <DialogBody className="mt-0 grid gap-g13 overflow-y-auto px-g21 py-g21 text-foreground">
               <RadioGroup className="grid gap-g8 sm:grid-cols-2" value={mode} onValueChange={(details) => details.value && setMode(details.value as ResetMode)}>
                 <RadioGroupLabel className="sm:col-span-2">{t('settings.reset.mode_label', 'After the reset')}</RadioGroupLabel>

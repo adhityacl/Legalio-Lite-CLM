@@ -1,3 +1,5 @@
+import { partnersApi } from '../api/partners';
+import { api, errorMessage } from '../api/client';
 import { AlphabeticalSelect } from './ui/alphabetical-select';
 import { SuggestInput, SuggestTagsInput } from './ui/suggest-input';
 import React, { useState } from 'react';
@@ -27,6 +29,7 @@ import { FileUpload, FileUploadDropzone, FileUploadDropzoneIcon, FileUploadHidde
 import { TagsInput, TagsInputClearTrigger, TagsInputControl, TagsInputHiddenInput, TagsInputInput, TagsInputItems, TagsInputLabel } from '@legalio/ui-components/tags-input';
 import { Spinner } from '@legalio/ui-components/spinner';
 import { Tooltip, TooltipBody, TooltipTrigger } from '@legalio/ui-components/tooltip';
+import { voidHandler } from '@legalio/shared/voidHandler';
 export const ENTERPRISE_DEPARTMENTS = [
   'Executive Office',
   'Commercial & Marketing',
@@ -125,7 +128,7 @@ export const PartnerModal: React.FC<PartnerModalProps> = ({
   const [savedTemplates, setSavedTemplates] = useState<string[]>(() => {
     const loaded = getSavedCategories(policy.industry.partnerCategories);
     if (partnerToEdit?.tags && partnerToEdit.tags.length > 0) {
-      return saveMultipleCategories(partnerToEdit.tags);
+      return saveMultipleCategories(partnerToEdit.tags, policy.industry.partnerCategories);
     }
     return loaded;
   });
@@ -149,26 +152,18 @@ export const PartnerModal: React.FC<PartnerModalProps> = ({
     setIsGeneratingNotes(true);
     setError(null);
     try {
-      const response = await fetch('/api/partners/generate-dd-notes', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          partner_name: namaPartner.trim(),
-          country,
-          entity_type: entityType,
-          tags: tags,
-          pdfBase64: fileData || undefined,
-        }),
+      const result = await api.post<{ success?: boolean; notes?: string }>('/partners/generate-dd-notes', {
+        partner_name: namaPartner.trim(),
+        country,
+        entity_type: entityType,
+        tags: tags,
+        pdfBase64: fileData || undefined,
       });
-      const result = await response.json();
-      if (!response.ok) {
-        throw new Error(result.error || t('partners.gagal_menghasilkan_ringkasan_due_diligence_ai', 'Gagal menghasilkan ringkasan Due Diligence AI.'));
-      }
       if (result.success && result.notes) {
         setNotes(result.notes);
       }
     } catch (err: any) {
-      setError(err.message || t('partners.error_generating_due_diligence_notes', 'Error generating Due Diligence notes'));
+      setError(errorMessage(err, t('partners.error_generating_due_diligence_notes', 'Error generating Due Diligence notes')));
     } finally {
       setIsGeneratingNotes(false);
     }
@@ -198,32 +193,7 @@ export const PartnerModal: React.FC<PartnerModalProps> = ({
     setIsParsing(true);
     setError(null);
     try {
-      let response: Response;
-      if (rawFileObj) {
-        const formData = new FormData();
-        formData.append('file', rawFileObj);
-        response = await fetch('/api/partners/parse', {
-          method: 'POST',
-          body: formData,
-        });
-      } else {
-        response = await fetch('/api/partners/parse', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pdfBase64: fileData })
-        });
-      }
-      const contentType = response.headers.get('content-type');
-      let result;
-      if (contentType && contentType.includes('application/json')) {
-        result = await response.json();
-      } else {
-        const text = await response.text();
-        throw new Error(text && text.trim().startsWith('<') ? t('partners.koneksi_ai_server_timeout_atau_sibuk', 'Koneksi AI Server timeout atau sibuk. Silakan coba kembali beberapa saat lagi.') : (text || t('partners.gagal_memproses_dokumen', 'Gagal memproses dokumen')));
-      }
-      if (!response.ok) {
-        throw new Error(result.error || t('partners.failed_to_parse', 'Failed to parse'));
-      }
+      const result = await partnersApi.parse(rawFileObj ?? { pdfBase64: fileData });
       if (result.success && result.data) {
         const parsed = result.data;
         if (parsed.partner_name) setNamaPartner(parsed.partner_name);
@@ -236,7 +206,7 @@ export const PartnerModal: React.FC<PartnerModalProps> = ({
         if (parsed.notes && parsed.notes !== '-') setNotes(parsed.notes);
       }
     } catch (err: any) {
-      setError(err.message || t('partners.error_parsing_document', 'Error parsing document'));
+      setError(errorMessage(err, t('partners.koneksi_ai_server_timeout_atau_sibuk', 'Koneksi AI Server timeout atau sibuk. Silakan coba kembali beberapa saat lagi.')));
     } finally {
       setIsParsing(false);
     }
@@ -245,7 +215,7 @@ export const PartnerModal: React.FC<PartnerModalProps> = ({
   /** TagsInput change: new categories are remembered as templates; duplicates are ignored case-insensitively. */
   const handleTagsChange = (next: string[]) => {
     const unique = next.map((tag) => tag.trim()).filter((tag, index, all) => tag && all.findIndex((other) => other.toLowerCase() === tag.toLowerCase()) === index);
-    unique.filter((tag) => !tags.some((existing) => existing.toLowerCase() === tag.toLowerCase())).forEach((tag) => setSavedTemplates(saveCategory(tag)));
+    unique.filter((tag) => !tags.some((existing) => existing.toLowerCase() === tag.toLowerCase())).forEach((tag) => setSavedTemplates(saveCategory(tag, policy.industry.partnerCategories)));
     setTags(unique);
   };
 
@@ -285,7 +255,7 @@ export const PartnerModal: React.FC<PartnerModalProps> = ({
     setSubmitting(true);
 
     if (tags.length > 0) {
-      saveMultipleCategories(tags);
+      saveMultipleCategories(tags, policy.industry.partnerCategories);
     }
 
     const kontakString = `${emailPic.trim()} / ${teleponPic.trim()}`;
@@ -316,7 +286,7 @@ export const PartnerModal: React.FC<PartnerModalProps> = ({
     identifiers, dd_documents: partnerToEdit?.dd_documents }, partners, new Date().toISOString().slice(0, 10));
 
   return (
-    <form onSubmit={handleSubmit} className="w-full min-w-0 space-y-g21" aria-labelledby="partner-form-heading">
+    <form onSubmit={voidHandler(handleSubmit)} className="w-full min-w-0 space-y-g21" aria-labelledby="partner-form-heading">
       <div className="flex flex-wrap items-center justify-between gap-g13">
         <Heading as="h2" size="md" weight="semibold" id="partner-form-heading">
           {partnerToEdit?.partner_id ? t('form.partner.title_edit', 'Edit Data Partner') : t('form.partner.page_title_new', 'Add a new partner')}
@@ -445,7 +415,7 @@ export const PartnerModal: React.FC<PartnerModalProps> = ({
                     />
                     <Tooltip><TooltipTrigger asChild><Button variant="outline" size="sm"
                       type="button"
-                      onClick={handleGenerateNotes}
+                      onClick={voidHandler(handleGenerateNotes)}
                       disabled={isGeneratingNotes || !namaPartner.trim()}
                       className="absolute bottom-g8 end-g8"
                     >
@@ -467,7 +437,7 @@ export const PartnerModal: React.FC<PartnerModalProps> = ({
                 </FileUploadDropzone>
                 <FileUploadHiddenInput />
               </FileUpload>
-              {fileData && <Button variant="secondary" onClick={handleParsePartner} loading={isParsing} className="self-start">{isParsing ? t('partners.parsing', 'Parsing...') : t('partners.parse_file', 'Parse File')}</Button>}
+              {fileData && <Button variant="secondary" onClick={voidHandler(handleParsePartner)} loading={isParsing} className="self-start">{isParsing ? t('partners.parsing', 'Parsing...') : t('partners.parse_file', 'Parse File')}</Button>}
             </FormSection>
             {error && (
               <Alert status="error" role="alert"><AlertIndicator /><AlertContent><AlertDescription>{error}</AlertDescription></AlertContent></Alert>

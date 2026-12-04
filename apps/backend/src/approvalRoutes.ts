@@ -1,6 +1,7 @@
 import express from "express";
 import crypto from "crypto";
-import type { Database } from "better-sqlite3";
+import type { Sql } from "./db";
+import { forwardAsyncRouteErrors } from "./asyncRoutes";
 import {
   APPROVAL_CATEGORIES,
   APPROVAL_FILE_TYPES,
@@ -10,68 +11,20 @@ import {
 import type { OrgContext } from "./rbac";
 import { requestIdOf } from "./identity";
 import { appendAudit } from "./organizationSettingsStore";
+import { emitWebhookEvent } from "./webhooks";
+import { announceApprovalNotices, enqueueNotice, getApprovalSettings } from "./approvalNotifications";
 
-// shortcut: one fixed SLA for every request, make it a per-organization setting when someone asks.
-const SLA_MS = 48 * 60 * 60 * 1000;
+// The SLA is a per-organization setting (approval_settings, default 48 h); a request keeps the deadline it was created with.
 const NEAR_SLA_MS = 6 * 60 * 60 * 1000;
 const MAX_APPROVERS = 10;
 const MAX_TEXT = 2000;
-
-/** Approval tables live beside the document tables; foreign keys are not enforced, so deletes cascade by hand. */
-export function ensureApprovalSchema(db: Database) {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS approval_requests (
-      id TEXT PRIMARY KEY,
-      organization_id TEXT NOT NULL,
-      code TEXT NOT NULL,
-      title TEXT NOT NULL,
-      category TEXT NOT NULL,
-      note TEXT NOT NULL DEFAULT '',
-      status TEXT NOT NULL DEFAULT 'pending',
-      current_step INTEGER NOT NULL DEFAULT 1,
-      source TEXT NOT NULL,
-      document_id TEXT,
-      file_name TEXT NOT NULL,
-      file_mime TEXT NOT NULL DEFAULT '',
-      file_size INTEGER NOT NULL DEFAULT 0,
-      file_data BLOB,
-      created_by TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      due_at TEXT NOT NULL,
-      decided_at TEXT
-    );
-    CREATE INDEX IF NOT EXISTS idx_approval_requests_org ON approval_requests (organization_id, status);
-
-    CREATE TABLE IF NOT EXISTS approval_steps (
-      id TEXT PRIMARY KEY,
-      request_id TEXT NOT NULL,
-      step_no INTEGER NOT NULL,
-      approver_id TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'waiting',
-      comment TEXT NOT NULL DEFAULT '',
-      decided_at TEXT,
-      UNIQUE (request_id, step_no)
-    );
-    CREATE INDEX IF NOT EXISTS idx_approval_steps_approver ON approval_steps (approver_id, status);
-
-    CREATE TABLE IF NOT EXISTS approval_events (
-      id TEXT PRIMARY KEY,
-      request_id TEXT NOT NULL,
-      actor_id TEXT NOT NULL,
-      kind TEXT NOT NULL,
-      message TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_approval_events_request ON approval_events (request_id, created_at);
-  `);
-}
 
 /**
  * My Approval owns `pending_review` and `approved`: returns why a manual document status change
  * (or a delete, when `next` is null) is refused, or null when it is allowed.
  */
-export function approvalStatusLock(db: Database, documentId: string, current: string, next: string | null): string | null {
-  const pending = db.prepare(`SELECT 1 FROM approval_requests WHERE document_id = ? AND status = 'pending'`).get(documentId);
+export async function approvalStatusLock(db: Sql, documentId: string, current: string, next: string | null): Promise<string | null> {
+  const pending = await db.get(`SELECT 1 FROM approval_requests WHERE document_id = ? AND status = 'pending'`, documentId);
   if (pending) return "This document is in an approval flow; it changes only through My Approval.";
   if (next === null || next === current) return null;
   if (next === "pending_review" || next === "approved") return "Submit the document in My Approval to change it to this status.";
@@ -80,7 +33,7 @@ export function approvalStatusLock(db: Database, documentId: string, current: st
 }
 
 export interface ApprovalRouterOptions {
-  db: Database;
+  db: Sql;
   /** Organization of the verified request context; never widened by client input. */
   tenantOf: (req: express.Request) => string;
 }
@@ -111,8 +64,8 @@ const SUMMARY_COLUMNS = `
 const bad = (res: express.Response, message: string) => res.status(400).json({ error: "INVALID_INPUT", message });
 
 export function createApprovalRouter({ db, tenantOf }: ApprovalRouterOptions) {
-  ensureApprovalSchema(db);
   const router = express.Router();
+  forwardAsyncRouteErrors(router);
   const ctxOf = (req: express.Request) => (req as unknown as { orgContext?: OrgContext }).orgContext ?? null;
 
   router.use("/approvals", (req, res, next) => {
@@ -128,34 +81,32 @@ export function createApprovalRouter({ db, tenantOf }: ApprovalRouterOptions) {
     );
 
   // Viewers cannot open My Approval, so they cannot be approvers either.
-  const activeMembers = (org: string) =>
-    db.prepare(`
-      SELECT u.id, u.name, m.role FROM member m JOIN "user" u ON u.id = m.userId
-      WHERE m.organizationId = ? AND m.status = 'active' AND m.role <> 'viewer' ORDER BY u.name COLLATE NOCASE
-    `).all(org) as Array<{ id: string; name: string; role: string }>;
+  const activeMembers = async (org: string) =>
+    await db.all(`
+      SELECT u.id, u.name, m.role FROM member m JOIN "user" u ON u.id = m."userId"
+      WHERE m."organizationId" = ? AND m.status = 'active' AND m.role <> 'viewer' ORDER BY lower(u.name)
+    `, org) as Array<{ id: string; name: string; role: string }>;
 
-  const isApprover = (requestId: string, userId: string) =>
-    Boolean(db.prepare(`SELECT 1 FROM approval_steps WHERE request_id = ? AND approver_id = ?`).get(requestId, userId));
+  const isApprover = async (requestId: string, userId: string) =>
+    Boolean(await db.get(`SELECT 1 FROM approval_steps WHERE request_id = ? AND approver_id = ?`, requestId, userId));
 
   /** Requester, any approver in the chain, or a tenant auditor; everyone else gets 404. */
   const withRequest =
     (handler: (req: express.Request, res: express.Response, row: RequestRow, ctx: OrgContext) => unknown) =>
-    (req: express.Request, res: express.Response) => {
+    async (req: express.Request, res: express.Response) => {
       const ctx = ctxOf(req)!;
-      const row = db
-        .prepare(`SELECT id, organization_id, status, current_step, created_by, document_id FROM approval_requests WHERE id = ? AND organization_id = ?`)
-        .get(req.params.id, tenantOf(req)) as RequestRow | undefined;
+      const row = await db.get(`SELECT id, organization_id, status, current_step, created_by, document_id FROM approval_requests WHERE id = ? AND organization_id = ?`, req.params.id, tenantOf(req)) as RequestRow | undefined;
       const visible =
-        row && (row.created_by === ctx.userId || ctx.permissions.includes("tenant.audit.read") || isApprover(row.id, ctx.userId));
+        row && (row.created_by === ctx.userId || ctx.permissions.includes("tenant.audit.read") || await isApprover(row.id, ctx.userId));
       if (!row || !visible) return res.status(404).json({ error: "Approval not found." });
       return handler(req, res, row, ctx);
     };
 
-  router.get("/approvals/approvers", (req, res) => {
-    res.json({ approvers: activeMembers(tenantOf(req)) });
+  router.get("/approvals/approvers", async (req, res) => {
+    res.json({ approvers: await activeMembers(tenantOf(req)) });
   });
 
-  router.get("/approvals", (req, res) => {
+  router.get("/approvals", async (req, res) => {
     const ctx = ctxOf(req)!;
     const params: Record<string, string> = { org: tenantOf(req), me: ctx.userId };
     const where = ["r.organization_id = @org"];
@@ -171,7 +122,7 @@ export function createApprovalRouter({ db, tenantOf }: ApprovalRouterOptions) {
 
     const search = str(req.query.search);
     if (search) {
-      where.push(`(r.title LIKE @search OR r.code LIKE @search OR ${FILE_NAME} LIKE @search OR ${nameOf("r.created_by")} LIKE @search)`);
+      where.push(`(r.title ILIKE @search OR r.code ILIKE @search OR ${FILE_NAME} ILIKE @search OR ${nameOf("r.created_by")} ILIKE @search)`);
       params.search = `%${search}%`;
     }
     const category = str(req.query.category);
@@ -179,26 +130,20 @@ export function createApprovalRouter({ db, tenantOf }: ApprovalRouterOptions) {
       where.push(`${CATEGORY} = @category`);
       params.category = category;
     }
-    const items = db
-      .prepare(`SELECT ${SUMMARY_COLUMNS} FROM ${FROM_REQUESTS} WHERE ${where.join(" AND ")} ORDER BY r.status = 'pending' DESC, r.due_at ASC LIMIT 200`)
-      .all(params);
+    const items = await db.all(`SELECT ${SUMMARY_COLUMNS} FROM ${FROM_REQUESTS} WHERE ${where.join(" AND ")} ORDER BY r.status = 'pending' DESC, r.due_at ASC LIMIT 200`, params);
 
     const now = new Date();
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
-    const counts = db
-      .prepare(`SELECT COUNT(*) AS waiting, COALESCE(SUM(r.due_at <= @soon), 0) AS near FROM approval_requests r WHERE r.organization_id = @org AND ${inbox}`)
-      .get({ org: params.org, me: params.me, soon: new Date(now.getTime() + NEAR_SLA_MS).toISOString() }) as { waiting: number; near: number };
-    const done = db
-      .prepare(`
+    const counts = await db.get(`SELECT COUNT(*) AS waiting, COUNT(*) FILTER (WHERE r.due_at <= @soon) AS near FROM approval_requests r WHERE r.organization_id = @org AND ${inbox}`, { org: params.org, me: params.me, soon: new Date(now.getTime() + NEAR_SLA_MS).toISOString() }) as { waiting: number; near: number };
+    const done = await db.get(`
         SELECT COUNT(*) AS n FROM approval_steps s JOIN approval_requests r ON r.id = s.request_id
         WHERE r.organization_id = ? AND s.approver_id = ? AND s.decided_at >= ?
-      `)
-      .get(params.org, params.me, monthStart) as { n: number };
+      `, params.org, params.me, monthStart) as { n: number };
     const stats: ApprovalStats = { waiting: counts.waiting, near_sla: counts.near, done_this_month: done.n };
     res.json({ items, stats });
   });
 
-  router.post("/approvals", (req, res) => {
+  router.post("/approvals", async (req, res) => {
     const ctx = ctxOf(req)!;
     const org = tenantOf(req);
     const body = req.body || {};
@@ -208,7 +153,7 @@ export function createApprovalRouter({ db, tenantOf }: ApprovalRouterOptions) {
     if (!title) return bad(res, "Title is required.");
 
     const approverIds: string[] = Array.isArray(body.approverIds) ? body.approverIds.map(str) : [];
-    const members = new Set(activeMembers(org).map((m) => m.id));
+    const members = new Set((await activeMembers(org)).map((m) => m.id));
     if (approverIds.length === 0 || approverIds.length > MAX_APPROVERS) return bad(res, `Choose 1 to ${MAX_APPROVERS} approvers.`);
     if (new Set(approverIds).size !== approverIds.length) return bad(res, "An approver can appear only once.");
     if (approverIds.includes(ctx.userId)) return bad(res, "You cannot approve your own request.");
@@ -225,9 +170,7 @@ export function createApprovalRouter({ db, tenantOf }: ApprovalRouterOptions) {
     let fileSize = 0;
     let fileData: Buffer | null = null;
     if (documentId) {
-      const doc = db
-        .prepare(`SELECT name, type, file_size, status FROM contract_documents WHERE id = ? AND organization_id = ?`)
-        .get(documentId, org) as { name: string; type: string; file_size: number; status: string } | undefined;
+      const doc = await db.get(`SELECT name, type, file_size, status FROM contract_documents WHERE id = ? AND organization_id = ?`, documentId, org) as { name: string; type: string; file_size: number; status: string } | undefined;
       if (!doc || doc.status === "archived") return bad(res, "Document not found.");
       source = "document";
       category = doc.type;
@@ -248,45 +191,57 @@ export function createApprovalRouter({ db, tenantOf }: ApprovalRouterOptions) {
     const id = newId("apr");
     const now = new Date();
     const at = now.toISOString();
-    db.transaction(() => {
+    const refused = await db.tx(async () => {
+      if (documentId) {
+        // Row lock first: a concurrent submit or delete of this document waits, then the checks below see its commit.
+        await db.run(`UPDATE contract_documents SET id = id WHERE id = ?`, documentId);
+        const doc = await db.get(`SELECT status FROM contract_documents WHERE id = ? AND organization_id = ?`, documentId, org) as { status: string } | undefined;
+        if (!doc || doc.status === "archived") return "DOCUMENT_NOT_FOUND";
+        if (await db.get(`SELECT 1 FROM approval_requests WHERE document_id = ? AND status = 'pending'`, documentId)) return "APPROVAL_PENDING";
+      }
+      // Serializes code allocation per organization; without it two submits read the same MAX.
+      await db.get(`SELECT pg_advisory_xact_lock(hashtext('approval:' || ?))`, org);
       const year = now.getFullYear();
       // MAX, not COUNT: deleting an earlier request must not make the next code repeat.
-      const { n } = db
-        .prepare(`SELECT COALESCE(MAX(CAST(substr(code, 9) AS INTEGER)), 0) AS n FROM approval_requests WHERE organization_id = ? AND code LIKE ?`)
-        .get(org, `OA-${year}-%`) as { n: number };
+      const { n } = await db.get(`SELECT COALESCE(MAX(CAST(substr(code, 9) AS INTEGER)), 0) AS n FROM approval_requests WHERE organization_id = ? AND code LIKE ?`, org, `OA-${year}-%`) as { n: number };
       const code = `OA-${year}-${String(n + 1).padStart(5, "0")}`;
-      db.prepare(`
+      const slaMs = (await getApprovalSettings(db, org)).slaHours * 60 * 60 * 1000;
+      await db.run(`
         INSERT INTO approval_requests (id, organization_id, code, title, category, note, source, document_id, file_name, file_mime, file_size, file_data, created_by, created_at, due_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(id, org, code, title, category, note, source, documentId || null, fileName, fileMime, fileSize, fileData, ctx.userId, at, new Date(now.getTime() + SLA_MS).toISOString());
-      const insertStep = db.prepare(`INSERT INTO approval_steps (id, request_id, step_no, approver_id) VALUES (?, ?, ?, ?)`);
-      approverIds.forEach((approverId, i) => insertStep.run(newId("aps"), id, i + 1, approverId));
-      db.prepare(`INSERT INTO approval_events (id, request_id, actor_id, kind, message, created_at) VALUES (?, ?, ?, 'submitted', ?, ?)`)
-        .run(newId("ape"), id, ctx.userId, note, at);
-      if (documentId) db.prepare(`UPDATE contract_documents SET status = 'pending_review' WHERE id = ?`).run(documentId);
-      audit(req, ctx, "approval.submit", id);
-    })();
+      `, id, org, code, title, category, note, source, documentId || null, fileName, fileMime, fileSize, fileData, ctx.userId, at, new Date(now.getTime() + slaMs).toISOString());
+      for (const [i, approverId] of approverIds.entries()) await db.run(`INSERT INTO approval_steps (id, request_id, step_no, approver_id) VALUES (?, ?, ?, ?)`, newId("aps"), id, i + 1, approverId);
+      await db.run(`INSERT INTO approval_events (id, request_id, actor_id, kind, message, created_at) VALUES (?, ?, ?, 'submitted', ?, ?)`, newId("ape"), id, ctx.userId, note, at);
+      if (documentId) await db.run(`UPDATE contract_documents SET status = 'pending_review' WHERE id = ?`, documentId);
+      await audit(req, ctx, "approval.submit", id);
+      await emitWebhookEvent(db, org, "approval.requested", {
+        approvalId: id, code, title, category, requesterId: ctx.userId, approverIds, currentStep: 1, dueAt: new Date(now.getTime() + slaMs).toISOString(), documentId: documentId || null,
+      });
+      await enqueueNotice(db, { organizationId: org, requestId: id, stepNo: 1, kind: "requested", recipientId: approverIds[0], payload: { code, title, category, requesterId: ctx.userId, dueAt: new Date(now.getTime() + slaMs).toISOString(), stepNo: 1, stepCount: approverIds.length } });
+      return null;
+    });
+    if (refused === "DOCUMENT_NOT_FOUND") return bad(res, "Document not found.");
+    if (refused) return res.status(409).json({ error: refused, message: "This document is already in an approval flow." });
+    announceApprovalNotices();
     res.status(201).json({ id });
   });
 
-  router.get("/approvals/:id", withRequest((_req, res, row) => {
-    const detail = db
-      .prepare(`SELECT ${SUMMARY_COLUMNS}, r.note, r.source, r.document_id, r.file_mime, COALESCE(d.file_size, r.file_size) AS file_size FROM ${FROM_REQUESTS} WHERE r.id = ?`)
-      .get(row.id);
-    const steps = db.prepare(`
+  router.get("/approvals/:id", withRequest(async (_req, res, row) => {
+    const detail = await db.get(`SELECT ${SUMMARY_COLUMNS}, r.note, r.source, r.document_id, r.file_mime, COALESCE(d.file_size, r.file_size) AS file_size FROM ${FROM_REQUESTS} WHERE r.id = ?`, row.id);
+    const steps = await db.all(`
       SELECT s.step_no, s.approver_id, s.status, s.comment, s.decided_at, ${nameOf("s.approver_id")} AS approver_name,
-        (SELECT m.role FROM member m WHERE m.userId = s.approver_id AND m.organizationId = @org) AS approver_role
+        (SELECT m.role FROM member m WHERE m."userId" = s.approver_id AND m."organizationId" = @org) AS approver_role
       FROM approval_steps s WHERE s.request_id = @id ORDER BY s.step_no
-    `).all({ id: row.id, org: row.organization_id });
-    const events = db.prepare(`
+    `, { id: row.id, org: row.organization_id });
+    const events = await db.all(`
       SELECT e.id, e.actor_id, e.kind, e.message, e.created_at, ${nameOf("e.actor_id")} AS actor_name
-      FROM approval_events e WHERE e.request_id = ? ORDER BY e.created_at, e.rowid
-    `).all(row.id);
+      FROM approval_events e WHERE e.request_id = ? ORDER BY e.created_at, e.seq
+    `, row.id);
     res.json({ ...(detail as object), steps, events });
   }));
 
-  router.get("/approvals/:id/file", withRequest((_req, res, row) => {
-    const file = db.prepare(`SELECT file_name, file_mime, file_data FROM approval_requests WHERE id = ?`).get(row.id) as
+  router.get("/approvals/:id/file", withRequest(async (_req, res, row) => {
+    const file = await db.get(`SELECT file_name, file_mime, file_data FROM approval_requests WHERE id = ?`, row.id) as
       | { file_name: string; file_mime: string; file_data: Buffer | null }
       | undefined;
     if (!file?.file_data) return res.status(404).json({ error: "This approval has no uploaded file." });
@@ -298,55 +253,66 @@ export function createApprovalRouter({ db, tenantOf }: ApprovalRouterOptions) {
     res.end(file.file_data);
   }));
 
-  router.post("/approvals/:id/decision", withRequest((req, res, row, ctx) => {
+  router.post("/approvals/:id/decision", withRequest(async (req, res, row, ctx) => {
     const decision = str(req.body?.decision);
     const comment = str(req.body?.comment).slice(0, MAX_TEXT);
     if (decision !== "approve" && decision !== "reject") return bad(res, "Decision must be approve or reject.");
     if (decision === "reject" && !comment) return bad(res, "Add a comment explaining the rejection.");
-    const step = db
-      .prepare(`SELECT id, approver_id FROM approval_steps WHERE request_id = ? AND step_no = ?`)
-      .get(row.id, row.current_step) as { id: string; approver_id: string } | undefined;
+    const step = await db.get(`SELECT id, approver_id FROM approval_steps WHERE request_id = ? AND step_no = ?`, row.id, row.current_step) as { id: string; approver_id: string } | undefined;
     if (row.status !== "pending" || step?.approver_id !== ctx.userId) {
       return res.status(403).json({ error: "NOT_CURRENT_APPROVER", message: "This approval is not waiting for you." });
     }
 
     const at = new Date().toISOString();
     const stepStatus = decision === "approve" ? "approved" : "rejected";
-    db.transaction(() => {
-      db.prepare(`UPDATE approval_steps SET status = ?, comment = ?, decided_at = ? WHERE id = ?`).run(stepStatus, comment, at, step.id);
-      db.prepare(`INSERT INTO approval_events (id, request_id, actor_id, kind, message, created_at) VALUES (?, ?, ?, ?, ?, ?)`)
-        .run(newId("ape"), row.id, ctx.userId, stepStatus, comment, at);
-      const { total } = db.prepare(`SELECT COUNT(*) AS total FROM approval_steps WHERE request_id = ?`).get(row.id) as { total: number };
+    const decided = await db.tx(async () => {
+      const { total } = await db.get(`SELECT COUNT(*) AS total FROM approval_steps WHERE request_id = ?`, row.id) as { total: number };
       const finished = decision === "reject" || row.current_step >= total;
-      if (finished) {
-        db.prepare(`UPDATE approval_requests SET status = ?, decided_at = ? WHERE id = ?`).run(stepStatus, at, row.id);
-        if (row.document_id) {
-          db.prepare(`UPDATE contract_documents SET status = ? WHERE id = ?`).run(decision === "approve" ? "approved" : "draft", row.document_id);
-        }
-      } else {
-        db.prepare(`UPDATE approval_requests SET current_step = current_step + 1 WHERE id = ?`).run(row.id);
+      // Guarded on the step checked above: a concurrent decision that already moved the request on matches nothing.
+      const { changes } = finished
+        ? await db.run(`UPDATE approval_requests SET status = ?, decided_at = ? WHERE id = ? AND status = 'pending' AND current_step = ?`, stepStatus, at, row.id, row.current_step)
+        : await db.run(`UPDATE approval_requests SET current_step = current_step + 1 WHERE id = ? AND status = 'pending' AND current_step = ?`, row.id, row.current_step);
+      if (changes !== 1) return false;
+      await db.run(`UPDATE approval_steps SET status = ?, comment = ?, decided_at = ? WHERE id = ?`, stepStatus, comment, at, step.id);
+      await db.run(`INSERT INTO approval_events (id, request_id, actor_id, kind, message, created_at) VALUES (?, ?, ?, ?, ?, ?)`, newId("ape"), row.id, ctx.userId, stepStatus, comment, at);
+      if (finished && row.document_id) {
+        await db.run(`UPDATE contract_documents SET status = ? WHERE id = ?`, decision === "approve" ? "approved" : "draft", row.document_id);
       }
-      audit(req, ctx, `approval.${decision}`, row.id);
-    })();
+      await audit(req, ctx, `approval.${decision}`, row.id);
+      const summary = await db.get(`SELECT code, title FROM approval_requests WHERE id = ?`, row.id) as { code: string; title: string };
+      const next = finished ? null : await db.get(`SELECT approver_id FROM approval_steps WHERE request_id = ? AND step_no = ?`, row.id, row.current_step + 1) as { approver_id: string } | undefined;
+      await emitWebhookEvent(db, row.organization_id, "approval.decided", {
+        approvalId: row.id, code: summary.code, title: summary.title, decision: stepStatus, stepNo: row.current_step, approverId: ctx.userId, comment: comment.slice(0, 500),
+        requestStatus: finished ? stepStatus : "pending", finished, nextApproverId: next?.approver_id ?? null, documentId: row.document_id,
+      });
+      const detail = await db.get(`SELECT due_at FROM approval_requests WHERE id = ?`, row.id) as { due_at: string };
+      const notice = { code: summary.code, title: summary.title, requesterId: row.created_by, approverId: ctx.userId, dueAt: detail.due_at, stepNo: row.current_step, stepCount: total };
+      // The requester hears every decision; the next approver is asked when the chain moves on.
+      await enqueueNotice(db, { organizationId: row.organization_id, requestId: row.id, stepNo: row.current_step, kind: "decided", recipientId: row.created_by, payload: { ...notice, decision: stepStatus, comment: comment.slice(0, 500), finished } });
+      if (next) await enqueueNotice(db, { organizationId: row.organization_id, requestId: row.id, stepNo: row.current_step + 1, kind: "requested", recipientId: next.approver_id, payload: { ...notice, stepNo: row.current_step + 1 } });
+      return true;
+    });
+    if (!decided) return res.status(409).json({ error: "NOT_CURRENT_APPROVER", message: "This approval is no longer waiting for you." });
+    announceApprovalNotices();
     res.json({ ok: true });
   }));
 
-  router.delete("/approvals/:id", withRequest((req, res, row, ctx) => {
+  router.delete("/approvals/:id", withRequest(async (req, res, row, ctx) => {
     if (row.created_by !== ctx.userId) {
       return res.status(403).json({ error: "NOT_REQUESTER", message: "Only the requester can delete this approval." });
     }
-    if (row.status !== "pending") {
-      return res.status(409).json({ error: "APPROVAL_FINISHED", message: "A decided approval is part of the record and cannot be deleted." });
-    }
-    db.transaction(() => {
-      for (const table of ["approval_steps", "approval_events"]) db.prepare(`DELETE FROM ${table} WHERE request_id = ?`).run(row.id);
-      db.prepare(`DELETE FROM approval_requests WHERE id = ?`).run(row.id);
+    const deleted = await db.tx(async () => {
+      // Parent first and guarded: a decision committed since the check above keeps the request. No FKs, so order is free.
+      if ((await db.run(`DELETE FROM approval_requests WHERE id = ? AND status = 'pending'`, row.id)).changes !== 1) return false;
+      for (const table of ["approval_steps", "approval_events"]) await db.run(`DELETE FROM ${table} WHERE request_id = ?`, row.id);
       // A withdrawn review must not leave the document stuck in pending_review.
-      if (row.status === "pending" && row.document_id) {
-        db.prepare(`UPDATE contract_documents SET status = 'draft' WHERE id = ? AND status = 'pending_review'`).run(row.document_id);
+      if (row.document_id) {
+        await db.run(`UPDATE contract_documents SET status = 'draft' WHERE id = ? AND status = 'pending_review'`, row.document_id);
       }
-      audit(req, ctx, "approval.delete", row.id);
-    })();
+      await audit(req, ctx, "approval.delete", row.id);
+      return true;
+    });
+    if (!deleted) return res.status(409).json({ error: "APPROVAL_FINISHED", message: "A decided approval is part of the record and cannot be deleted." });
     res.json({ ok: true });
   }));
 

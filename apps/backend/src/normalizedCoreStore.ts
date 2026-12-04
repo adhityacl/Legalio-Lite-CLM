@@ -1,21 +1,10 @@
-import { createHash } from 'node:crypto';
-import type Database from 'better-sqlite3';
-import { ENTITIES, entityFor, NORMALIZED_MIGRATION, type EntitySchema, type Field } from './normalizedSchema';
+import type { Sql } from './db';
+import { ENTITIES, entityFor, type EntitySchema, type Field } from './normalizedSchema';
 import { migratePartnerContact } from './partnerContact';
 
-type DB = Database.Database;
+type DB = Sql;
 type Row = Record<string, any>;
 const q = (name: string) => `"${name.replaceAll('"', '""')}"`;
-// Compiling SQL dominates per-row cost; statements are reusable, so compile each text once per connection.
-const statements = new WeakMap<DB, Map<string, Database.Statement>>();
-function prep(db: DB, sql: string) {
-  let cache = statements.get(db);
-  if (!cache) statements.set(db, cache = new Map());
-  let statement = cache.get(sql);
-  if (!statement) cache.set(sql, statement = db.prepare(sql));
-  return statement;
-}
-export const normalizedCoreReady = (db: DB) => Boolean(prep(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'").get()) && Boolean(prep(db, 'SELECT 1 FROM schema_migrations WHERE id = ?').get(NORMALIZED_MIGRATION));
 
 // Integer coefficient + decimal scale preserves existing decimal amounts without rounding.
 export function decimalParts(value: unknown): { minor: bigint; scale: number } {
@@ -30,12 +19,12 @@ export function decimalParts(value: unknown): { minor: bigint; scale: number } {
   return { minor, scale };
 }
 function fieldDDL(field: Field): string {
-  if (field.kind === 'money') return `${q(field.sql + '_minor')} INTEGER, ${q(field.sql + '_scale')} INTEGER CHECK (${q(field.sql + '_scale')} BETWEEN 0 AND 30)`;
-  const type = field.kind === 'number' ? 'REAL' : field.kind === 'boolean' ? 'INTEGER' : 'TEXT';
-  const check = field.kind === 'boolean' ? ` CHECK (${q(field.sql)} IN (0,1))` : field.kind === 'json' ? ` CHECK (${q(field.sql)} IS NULL OR json_valid(${q(field.sql)}))` : '';
+  if (field.kind === 'money') return `${q(field.sql + '_minor')} bigint, ${q(field.sql + '_scale')} INTEGER CHECK (${q(field.sql + '_scale')} BETWEEN 0 AND 30)`;
+  const type = field.kind === 'number' ? 'double precision' : field.kind === 'boolean' ? 'INTEGER' : 'TEXT';
+  const check = field.kind === 'boolean' ? ` CHECK (${q(field.sql)} IN (0,1))` : '';
   return `${q(field.sql)} ${type}${check}`;
 }
-export function createNormalizedCoreSchema(db: DB) {
+export async function createNormalizedCoreSchema(db: DB) {
   for (const entity of ENTITIES) {
     const relations = entity.table === 'contracts' ? [
       'FOREIGN KEY (organization_id, partner_id) REFERENCES partners(organization_id, partner_id) DEFERRABLE INITIALLY DEFERRED',
@@ -47,23 +36,21 @@ export function createNormalizedCoreSchema(db: DB) {
       : entity.table === 'evaluations' ? ['FOREIGN KEY (organization_id, partner_id) REFERENCES partners(organization_id, partner_id) DEFERRABLE INITIALLY DEFERRED'] : [];
     // Global operational activity may have no organization; business ownership never gets guessed.
     const optionalOrg = entity.table === 'activity_logs';
-    db.exec(`CREATE TABLE IF NOT EXISTS ${q(entity.table)} (
+    await db.exec(`CREATE TABLE IF NOT EXISTS ${q(entity.table)} (
       ${q(entity.key)} TEXT PRIMARY KEY NOT NULL CHECK(length(trim(${q(entity.key)})) > 0),
       organization_id TEXT ${optionalOrg ? '' : 'NOT NULL'} REFERENCES organization(id) DEFERRABLE INITIALLY DEFERRED,
       record_position INTEGER NOT NULL,
-      extra_json TEXT NOT NULL DEFAULT '{}' CHECK(json_valid(extra_json)),
+      extra_json TEXT NOT NULL DEFAULT '{}',
       ${entity.fields.map(fieldDDL).join(',\n')},
-      ${entity.table === 'contracts' ? "risk_score REAL GENERATED ALWAYS AS (json_extract(redline_analysis,'$.overallRiskScore')) VIRTUAL, risk_level TEXT GENERATED ALWAYS AS (json_extract(redline_analysis,'$.riskLevel')) VIRTUAL," : ''}
       UNIQUE(organization_id, ${q(entity.key)})${relations.length ? ',\n' + relations.join(',\n') : ''}
     )`);
-    db.exec(`CREATE INDEX IF NOT EXISTS ${q('idx_v3_' + entity.table + '_org_order')} ON ${q(entity.table)}(organization_id, record_position, ${q(entity.key)})`);
+    await db.exec(`CREATE INDEX IF NOT EXISTS ${q('idx_v3_' + entity.table + '_org_order')} ON ${q(entity.table)}(organization_id, record_position, ${q(entity.key)})`);
   }
-  db.exec(`
-    CREATE INDEX IF NOT EXISTS idx_v3_partners_name ON partners(organization_id, partner_name COLLATE NOCASE, partner_id);
+  await db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_v3_partners_name ON partners(organization_id, lower(partner_name), partner_id);
     CREATE INDEX IF NOT EXISTS idx_v3_partners_owner ON partners(organization_id, internal_pic, partner_id);
     CREATE INDEX IF NOT EXISTS idx_v3_contracts_partner ON contracts(organization_id, partner_id);
     CREATE INDEX IF NOT EXISTS idx_v3_contracts_expiry ON contracts(organization_id, end_date, contract_id);
-    CREATE INDEX IF NOT EXISTS idx_v3_contracts_risk ON contracts(organization_id, risk_level, risk_score);
     CREATE INDEX IF NOT EXISTS idx_v3_contracts_reference ON contracts(organization_id, contract_number);
     CREATE INDEX IF NOT EXISTS idx_v3_ios_contract ON insertion_orders(organization_id, contract_id, io_id);
     CREATE INDEX IF NOT EXISTS idx_v3_ios_partner ON insertion_orders(organization_id, partner_id);
@@ -83,54 +70,36 @@ export function createNormalizedCoreSchema(db: DB) {
     CREATE INDEX IF NOT EXISTS idx_v3_contract_category ON contract_categories(category, contract_id);
     CREATE TABLE IF NOT EXISTS partner_identifiers (
       partner_id TEXT NOT NULL REFERENCES partners(partner_id) ON DELETE CASCADE, position INTEGER NOT NULL,
-      scheme TEXT, value TEXT, country TEXT, extra_json TEXT NOT NULL CHECK(json_valid(extra_json)), PRIMARY KEY(partner_id, position));
+      scheme TEXT, value TEXT, country TEXT, extra_json TEXT NOT NULL, PRIMARY KEY(partner_id, position));
     CREATE INDEX IF NOT EXISTS idx_v3_identifier_value ON partner_identifiers(scheme, value, partner_id);
     CREATE TABLE IF NOT EXISTS partner_dd_requirements (
       partner_id TEXT NOT NULL REFERENCES partners(partner_id) ON DELETE CASCADE, position INTEGER NOT NULL,
       key TEXT, name TEXT, required INTEGER CHECK(required IN (0,1)), expires INTEGER CHECK(expires IN (0,1)), status TEXT,
       document_number TEXT, expiry_date TEXT, link_drive TEXT, file_id TEXT, file_size TEXT, uploaded_at TEXT,
-      extra_json TEXT NOT NULL CHECK(json_valid(extra_json)), PRIMARY KEY(partner_id, position));
+      extra_json TEXT NOT NULL, PRIMARY KEY(partner_id, position));
     CREATE INDEX IF NOT EXISTS idx_v3_dd_expiry ON partner_dd_requirements(expiry_date, partner_id);
     CREATE TABLE IF NOT EXISTS partner_dd_files (
       partner_id TEXT NOT NULL, requirement_position INTEGER NOT NULL, position INTEGER NOT NULL,
       id TEXT, file_name TEXT, link_drive TEXT, file_size TEXT, uploaded_at TEXT, year TEXT, expiry_date TEXT,
-      extra_json TEXT NOT NULL CHECK(json_valid(extra_json)), PRIMARY KEY(partner_id, requirement_position, position),
+      extra_json TEXT NOT NULL, PRIMARY KEY(partner_id, requirement_position, position),
       FOREIGN KEY(partner_id, requirement_position) REFERENCES partner_dd_requirements(partner_id, position) ON DELETE CASCADE);
     CREATE TABLE IF NOT EXISTS spending_allocations (
       spending_id TEXT NOT NULL REFERENCES spendings(id) ON DELETE CASCADE, position INTEGER NOT NULL,
-      month TEXT NOT NULL, amount_minor INTEGER NOT NULL, amount_scale INTEGER NOT NULL,
-      extra_json TEXT NOT NULL CHECK(json_valid(extra_json)), PRIMARY KEY(spending_id, position), UNIQUE(spending_id, month));
+      month TEXT NOT NULL, amount_minor bigint NOT NULL, amount_scale INTEGER NOT NULL,
+      extra_json TEXT NOT NULL, PRIMARY KEY(spending_id, position), UNIQUE(spending_id, month));
     CREATE INDEX IF NOT EXISTS idx_v3_allocations_month ON spending_allocations(month, spending_id);
     CREATE TABLE IF NOT EXISTS spending_reporting_months (
       spending_id TEXT NOT NULL REFERENCES spendings(id) ON DELETE CASCADE, position INTEGER NOT NULL,
       month TEXT NOT NULL, PRIMARY KEY(spending_id, position));
     CREATE INDEX IF NOT EXISTS idx_v3_reporting_month ON spending_reporting_months(month, spending_id);
     CREATE TABLE IF NOT EXISTS search_records (
-      rowid INTEGER PRIMARY KEY, organization_id TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL,
+      organization_id TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL,
       title TEXT NOT NULL, body TEXT NOT NULL, UNIQUE(entity_type, entity_id));
-    CREATE VIEW IF NOT EXISTS v_partner_summary AS
-      SELECT p.partner_id,p.organization_id,p.partner_name,p.country,p.entity_type,p.partner_type,p.internal_pic,p.status_dd,p.notes,
-        (SELECT count(*) FROM contracts c WHERE c.organization_id=p.organization_id AND c.partner_id=p.partner_id) AS contract_count
-      FROM partners p;
-    CREATE VIEW IF NOT EXISTS v_contract_summary AS
-      SELECT c.contract_id,c.organization_id,c.partner_id,p.partner_name,c.contract_number,c.contract_title,c.parent_contract_id,
-        parent.contract_number AS parent_contract_number,c.start_date,c.end_date,c.currency,c.contract_value_minor,c.contract_value_scale,
-        c.status,c.status_approval,c.internal_pic,c.internal_notes,c.risk_level,c.risk_score
-      FROM contracts c JOIN partners p ON p.partner_id=c.partner_id AND p.organization_id=c.organization_id
-      LEFT JOIN contracts parent ON parent.contract_id=c.parent_contract_id AND parent.organization_id=c.organization_id;
     CREATE INDEX IF NOT EXISTS idx_v3_search_org ON search_records(organization_id, entity_type, entity_id);
-    CREATE VIRTUAL TABLE IF NOT EXISTS business_search USING fts5(title, body, content='search_records', content_rowid='rowid', tokenize='unicode61');
-    CREATE TRIGGER IF NOT EXISTS business_search_insert AFTER INSERT ON search_records BEGIN
-      INSERT INTO business_search(rowid,title,body) VALUES(new.rowid,new.title,new.body); END;
-    CREATE TRIGGER IF NOT EXISTS business_search_delete AFTER DELETE ON search_records BEGIN
-      INSERT INTO business_search(business_search,rowid,title,body) VALUES('delete',old.rowid,old.title,old.body); END;
-    CREATE TRIGGER IF NOT EXISTS business_search_update AFTER UPDATE ON search_records BEGIN
-      INSERT INTO business_search(business_search,rowid,title,body) VALUES('delete',old.rowid,old.title,old.body);
-      INSERT INTO business_search(rowid,title,body) VALUES(new.rowid,new.title,new.body); END;
   `);
 }
 
-function canonicalize(entity: EntitySchema, input: Row): Row {
+export function canonicalize(entity: EntitySchema, input: Row): Row {
   const row = { ...input };
   if (entity.table === 'partners') {
     migratePartnerContact(row);
@@ -147,7 +116,7 @@ const apiField = (api: string, sql = api, kind: Field['kind'] = 'text'): Field =
 const identifierFields = ['scheme','value','country'].map(api => apiField(api));
 const ddFields = [apiField('key'), apiField('name'), apiField('required','required','boolean'), apiField('expires','expires','boolean'), apiField('status'), apiField('documentNumber','document_number'), apiField('expiryDate','expiry_date'), apiField('linkDrive','link_drive'), apiField('fileId','file_id'), apiField('fileSize','file_size'), apiField('uploadedAt','uploaded_at')];
 const fileFields = [apiField('id'), apiField('fileName','file_name'), apiField('linkDrive','link_drive'), apiField('fileSize','file_size'), apiField('uploadedAt','uploaded_at'), apiField('year'), apiField('expiryDate','expiry_date')];
-function encodeFields(row: Row, fields: Field[], omitted: string[] = []) {
+export function encodeFields(row: Row, fields: Field[], omitted: string[] = []) {
   const known = new Set([...fields.map(field => field.api), ...omitted]);
   const extra: Row = Object.fromEntries(Object.entries(row).filter(([key, value]) => !known.has(key) || value === null));
   const values: Row = {};
@@ -163,7 +132,7 @@ function encodeFields(row: Row, fields: Field[], omitted: string[] = []) {
   values.extra_json = JSON.stringify(extra);
   return values;
 }
-function decodeFields(record: Row, fields: Field[]) {
+export function decodeFields(record: Row, fields: Field[]) {
   const row: Row = JSON.parse(record.extra_json || '{}');
   for (const field of fields) {
     if (field.kind === 'money') {
@@ -173,63 +142,97 @@ function decodeFields(record: Row, fields: Field[]) {
   }
   return row;
 }
-function upsert(db: DB, table: string, key: string[], values: Row) {
+export function upsert(db: DB, table: string, key: string[], values: Row) {
   const columns = Object.keys(values);
   const changed = columns.filter(column => !key.includes(column));
-  return prep(db, `INSERT INTO ${q(table)} (${columns.map(q).join(',')}) VALUES (${columns.map(column => '@' + column).join(',')})
+  return db.run(`INSERT INTO ${q(table)} (${columns.map(q).join(',')}) VALUES (${columns.map(column => '@' + column).join(',')})
     ON CONFLICT(${key.map(q).join(',')}) DO UPDATE SET ${changed.map(column => `${q(column)}=excluded.${q(column)}`).join(',')}
-    WHERE ${changed.map(column => `${q(table)}.${q(column)} IS NOT excluded.${q(column)}`).join(' OR ')}`).run(values);
+    WHERE ${changed.map(column => `${q(table)}.${q(column)} IS DISTINCT FROM excluded.${q(column)}`).join(' OR ')}`, values);
 }
-function arrayMarkers(row: Row, keys: string[]) {
+export function arrayMarkers(row: Row, keys: string[]) {
   const copy = { ...row };
   for (const key of keys) if (Array.isArray(copy[key])) copy[key] = [];
   return copy;
 }
-function writeChildren(db: DB, entity: EntitySchema, row: Row) {
+export async function writeChildren(db: DB, entity: EntitySchema, row: Row) {
   const id = String(row[entity.key]);
-  const replaceList = (table: string, parentKey: string, list: any[], make: (value: any, index: number) => Row) => {
-    prep(db, `DELETE FROM ${q(table)} WHERE ${q(parentKey)} = ?`).run(id);
-    list.forEach((value, position) => { const record = { [parentKey]: id, position, ...make(value, position) }; const columns = Object.keys(record); prep(db, `INSERT INTO ${q(table)} (${columns.map(q).join(',')}) VALUES (${columns.map(column => '@' + column).join(',')})`).run(record); });
+  const insert = (table: string, record: Row) => { const columns = Object.keys(record); return db.run(`INSERT INTO ${q(table)} (${columns.map(q).join(',')}) VALUES (${columns.map(column => '@' + column).join(',')})`, record); };
+  const replaceList = async (table: string, parentKey: string, list: any[], make: (value: any, index: number) => Row) => {
+    await db.run(`DELETE FROM ${q(table)} WHERE ${q(parentKey)} = ?`, id);
+    for (const [position, value] of list.entries()) await insert(table, { [parentKey]: id, position, ...make(value, position) });
   };
   if (entity.table === 'partners') {
-    replaceList('partner_categories','partner_id',row.tags || [], value => ({ category: value }));
-    replaceList('partner_identifiers','partner_id',row.identifiers || [], value => encodeFields(value,identifierFields));
-    replaceList('partner_dd_requirements','partner_id',row.dd_documents || [], value => encodeFields(arrayMarkers(value,['files']),ddFields));
-    (row.dd_documents || []).forEach((requirement: Row, index: number) => {
-      (requirement.files || []).forEach((file: Row, position: number) => {
-        const values = { partner_id: id, requirement_position: index, position, ...encodeFields(file,fileFields) };
-        const columns = Object.keys(values);
-        prep(db, `INSERT INTO partner_dd_files (${columns.map(q).join(',')}) VALUES (${columns.map(column => '@' + column).join(',')})`).run(values);
-      });
-    });
+    await replaceList('partner_categories','partner_id',row.tags || [], value => ({ category: value }));
+    await replaceList('partner_identifiers','partner_id',row.identifiers || [], value => encodeFields(value,identifierFields));
+    await replaceList('partner_dd_requirements','partner_id',row.dd_documents || [], value => encodeFields(arrayMarkers(value,['files']),ddFields));
+    for (const [index, requirement] of (row.dd_documents || []).entries()) {
+      for (const [position, file] of (requirement.files || []).entries()) {
+        await insert('partner_dd_files', { partner_id: id, requirement_position: index, position, ...encodeFields(file,fileFields) });
+      }
+    }
   }
-  if (entity.table === 'contracts') replaceList('contract_categories','contract_id',row.cooperation_categories || [], value => ({ category: value }));
+  if (entity.table === 'contracts') await replaceList('contract_categories','contract_id',row.cooperation_categories || [], value => ({ category: value }));
   if (entity.table === 'spendings') {
-    replaceList('spending_allocations','spending_id',row.month_allocations || [], value => ({ month: value.month, amount_minor: decimalParts(value.amount).minor, amount_scale: decimalParts(value.amount).scale, extra_json: JSON.stringify(Object.fromEntries(Object.entries(value).filter(([key]) => !['month','amount'].includes(key)))) }));
-    replaceList('spending_reporting_months','spending_id',row.invoice_month || [], value => ({ month: value }));
+    await replaceList('spending_allocations','spending_id',row.month_allocations || [], value => ({ month: value.month, amount_minor: decimalParts(value.amount).minor, amount_scale: decimalParts(value.amount).scale, extra_json: JSON.stringify(Object.fromEntries(Object.entries(value).filter(([key]) => !['month','amount'].includes(key)))) }));
+    await replaceList('spending_reporting_months','spending_id',row.invoice_month || [], value => ({ month: value }));
   }
 }
-function childArrays(db: DB, entity: EntitySchema, row: Row) {
-  const list = (table: string, parentKey: string) => prep(db, `SELECT * FROM ${q(table)} WHERE ${q(parentKey)} = ? ORDER BY position`).safeIntegers().all(row[entity.key]) as Row[];
-  const assign = (key: string, value: any[]) => { if (value.length || key in row) row[key] = value; };
+// One query per child table for the whole parent set (not per parent row), grouped here by parent key.
+// Sequential on purpose: inside sql.tx all queries share one client, where concurrent queries are deprecated in pg.
+async function childArrays(db: DB, entity: EntitySchema, rows: Row[]) {
+  const ids = rows.map(row => row[entity.key]);
+  const grouped = async (table: string, keys: string[]) => {
+    const groups = new Map<string, Row[]>();
+    for (const record of await db.all<Row>(`SELECT * FROM ${q(table)} WHERE ${q(keys[0])} = ANY(?) ORDER BY position`, ids)) {
+      const key = keys.map(column => record[column]).join('\u0000');
+      if (groups.has(key)) groups.get(key).push(record); else groups.set(key, [record]);
+    }
+    return (...parts: unknown[]) => groups.get(parts.join('\u0000')) ?? [];
+  };
+  const assign = (row: Row, key: string, value: any[]) => { if (value.length || key in row) row[key] = value; };
   if (entity.table === 'partners') {
-    assign('tags',list('partner_categories','partner_id').map(record => record.category));
-    assign('identifiers',list('partner_identifiers','partner_id').map(record => decodeFields(record,identifierFields)));
-    assign('dd_documents',list('partner_dd_requirements','partner_id').map(record => {
-      const requirement = decodeFields(record,ddFields);
-      const files = prep(db, 'SELECT * FROM partner_dd_files WHERE partner_id = ? AND requirement_position = ? ORDER BY position').safeIntegers().all(row.partner_id, record.position) as Row[];
-      if (files.length || 'files' in requirement) requirement.files = files.map(file => decodeFields(file,fileFields));
-      return requirement;
-    }));
-    if (!('pic_contact' in row) && (row.pic_email || row.pic_phone)) row.pic_contact = [row.pic_email,row.pic_phone].filter(Boolean).join(' / ');
+    const categories = await grouped('partner_categories',['partner_id']), identifiers = await grouped('partner_identifiers',['partner_id']);
+    const requirements = await grouped('partner_dd_requirements',['partner_id']), files = await grouped('partner_dd_files',['partner_id','requirement_position']);
+    for (const row of rows) {
+      const id = row[entity.key];
+      assign(row,'tags',categories(id).map(record => record.category));
+      assign(row,'identifiers',identifiers(id).map(record => decodeFields(record,identifierFields)));
+      assign(row,'dd_documents',requirements(id).map(record => {
+        const requirement = decodeFields(record,ddFields);
+        const list = files(id,record.position);
+        if (list.length || 'files' in requirement) requirement.files = list.map(file => decodeFields(file,fileFields));
+        return requirement;
+      }));
+      if (!('pic_contact' in row) && (row.pic_email || row.pic_phone)) row.pic_contact = [row.pic_email,row.pic_phone].filter(Boolean).join(' / ');
+    }
   }
-  if (entity.table === 'contracts') assign('cooperation_categories',list('contract_categories','contract_id').map(record => record.category));
+  if (entity.table === 'contracts') {
+    const categories = await grouped('contract_categories',['contract_id']);
+    for (const row of rows) assign(row,'cooperation_categories',categories(row[entity.key]).map(record => record.category));
+  }
   if (entity.table === 'spendings') {
-    assign('month_allocations',list('spending_allocations','spending_id').map(record => ({ ...JSON.parse(record.extra_json), month: record.month, amount: Number(`${record.amount_minor}e-${record.amount_scale}`) })));
-    assign('invoice_month',list('spending_reporting_months','spending_id').map(record => record.month));
+    const allocations = await grouped('spending_allocations',['spending_id']), months = await grouped('spending_reporting_months',['spending_id']);
+    for (const row of rows) {
+      assign(row,'month_allocations',allocations(row[entity.key]).map(record => ({ ...JSON.parse(record.extra_json), month: record.month, amount: Number(`${record.amount_minor}e-${record.amount_scale}`) })));
+      assign(row,'invoice_month',months(row[entity.key]).map(record => record.month));
+    }
   }
 }
-export function readBusinessRows(db: DB, table: string, organizationId?: string, searchIds?: string[]): Row[] {
+/** Marker keys whose child lists are stored in child tables: the parent row keeps an empty array placeholder in extra_json. */
+export const childMarkerKeys = (table: string) =>
+  table === 'partners' ? ['tags','identifiers','dd_documents'] : table === 'contracts' ? ['cooperation_categories'] : table === 'spendings' ? ['month_allocations','invoice_month'] : [];
+/** API rows from raw table records: decoded columns, the `version` column when the table has one, and the child lists. */
+export async function hydrateRecords(db: DB, entity: EntitySchema, records: Row[]): Promise<Row[]> {
+  const rows = records.map(record => {
+    const row = decodeFields(record,entity.fields);
+    row[entity.key] = record[entity.key]; row.organizationId = record.organization_id;
+    if (record.version != null) row.version = Number(record.version);
+    return row;
+  });
+  if (rows.length) await childArrays(db,entity,rows);
+  return rows;
+}
+export async function readBusinessRows(db: DB, table: string, organizationId?: string, searchIds?: string[]): Promise<Row[]> {
   const entity = entityFor(table);
   const clauses: string[] = []; const params: any[] = [];
   if (organizationId !== undefined) { clauses.push('organization_id = ?'); params.push(organizationId); }
@@ -237,77 +240,32 @@ export function readBusinessRows(db: DB, table: string, organizationId?: string,
     if (!searchIds.length) return [];
     clauses.push(`${q(entity.key)} IN (${searchIds.map(() => '?').join(',')})`); params.push(...searchIds);
   }
-  const records = prep(db, `SELECT * FROM ${q(table)}${clauses.length ? ' WHERE ' + clauses.join(' AND ') : ''} ORDER BY record_position, ${q(entity.key)}`).safeIntegers().all(...params) as Row[];
-  return records.map(record => { const row = decodeFields(record,entity.fields); row[entity.key] = record[entity.key]; row.organizationId = record.organization_id; childArrays(db,entity,row); return row; });
+  const records = await db.all<Row>(`SELECT * FROM ${q(table)}${clauses.length ? ' WHERE ' + clauses.join(' AND ') : ''} ORDER BY record_position, ${q(entity.key)}`, ...params);
+  return hydrateRecords(db,entity,records);
 }
-// Fingerprints of rows as last written, so an unchanged row costs one hash instead of several SQL round trips.
-// Trusted only while this connection made every change since: any other write (sessions, SQL editor, restore) drops it.
-// shortcut: any write by another module on this connection empties the cache, costing one full-speed-less save; upgrade to per-table counters if that is frequent.
-const syncedRows = new WeakMap<DB, { changes: number; fingerprints: Map<string, string> }>();
-const changesOf = (db: DB) => (prep(db, 'SELECT total_changes() AS n').get() as { n: number }).n;
-const fingerprintOf = (table: string, position: number, input: Row) =>
-  table + '\u0000' + createHash('sha1').update(position + ':' + JSON.stringify(input)).digest('base64');
-/** The caller's own writes after synchronizeBusinessRows (same save) must not count as foreign changes. */
-export function acknowledgeOwnWrites(db: DB) {
-  const state = syncedRows.get(db);
-  if (state) state.changes = changesOf(db);
+/** The row's entry in the workspace search index (no-op for entities without searchable text). */
+export async function writeSearchRecord(db: DB, entity: EntitySchema, row: Row, id: string) {
+  if (!entity.search.length) return;
+  const texts = entity.search.map(key => String(row[key] || ''));
+  await upsert(db,'search_records',['entity_type','entity_id'],{ organization_id: row.organizationId, entity_type: entity.table, entity_id: id, title: texts[0], body: texts.slice(1).join('\n') });
 }
-export function synchronizeBusinessRows(db: DB, data: Row) {
-  const previous = syncedRows.get(db);
-  const known = previous && previous.changes === changesOf(db) ? previous.fingerprints : new Map<string, string>();
-  const written = new Map<string, string>();
-  // All tables commit together. Deferred constraints support reparenting and full replacement.
-  try {
-  db.transaction(() => {
-    for (const entity of ENTITIES) {
-      const rows = Array.isArray(data[entity.collection]) ? data[entity.collection] : [];
-      const seen = new Set<string>();
-      for (const [position,input] of rows.entries()) {
-        const fingerprint = fingerprintOf(entity.table,position,input);
-        const unchanged = known.get(fingerprint);
-        if (unchanged !== undefined) {
-          if (seen.has(unchanged)) throw new Error(`Duplicate ${entity.key} in ${entity.table}: ${unchanged}`);
-          seen.add(unchanged);
-          written.set(fingerprint,unchanged);
-          continue;
-        }
-        const row = canonicalize(entity,input);
-        const id = String(row[entity.key] || '');
-        if (!id.trim()) throw new Error(`Missing ${entity.key} in ${entity.table}`);
-        if (seen.has(id)) throw new Error(`Duplicate ${entity.key} in ${entity.table}: ${id}`);
-        seen.add(id);
-        written.set(fingerprint,id);
-        const old = readBusinessRows(db,entity.table,undefined,[id])[0];
-        const markerKeys = entity.table === 'partners' ? ['tags','identifiers','dd_documents'] : entity.table === 'contracts' ? ['cooperation_categories'] : entity.table === 'spendings' ? ['month_allocations','invoice_month'] : [];
-        const values = { [entity.key]: id, organization_id: row.organizationId ?? null, record_position: position, ...encodeFields(arrayMarkers(row,markerKeys), entity.fields, [entity.key,'organizationId']) };
-        upsert(db,entity.table,[entity.key],values);
-        // Only replace child rows when their values actually change.
-        if (!old || markerKeys.some(key => JSON.stringify(old[key]) !== JSON.stringify(row[key]))) writeChildren(db,entity,row);
-        if (entity.search.length) {
-          const texts = entity.search.map(key => String(row[key] || ''));
-          upsert(db,'search_records',['entity_type','entity_id'],{ organization_id: row.organizationId, entity_type: entity.table, entity_id: id, title: texts[0], body: texts.slice(1).join('\n') });
-        }
-      }
-      const stored = prep(db, `SELECT ${q(entity.key)} AS id FROM ${q(entity.table)}`).all() as {id:string}[];
-      for (const {id} of stored) if (!seen.has(id)) {
-        prep(db, `DELETE FROM ${q(entity.table)} WHERE ${q(entity.key)} = ?`).run(id);
-        prep(db, 'DELETE FROM search_records WHERE entity_type = ? AND entity_id = ?').run(entity.table,id);
-      }
-    }
-  })();
-  } catch (error) {
-    syncedRows.delete(db); // rolled back: nothing about the cache can be trusted
-    throw error;
-  }
-  syncedRows.set(db,{ changes: changesOf(db), fingerprints: written });
-}
-export interface SearchHit { entity_type: string; entity_id: string; title: string; score: number }
-export function searchBusinessRows(db: DB, organizationId: string, query: string): SearchHit[] {
+export interface SearchHit { entity_type: string; entity_id: string; title: string }
+/** `ILIKE` patterns for each word of a free-text query (at most 16); `_` and `\` are literal. */
+export function searchPatterns(query: string): string[] {
   const tokens = query.match(/[\p{L}\p{N}_]+/gu)?.slice(0,16) || [];
-  if (!tokens.length) return [];
-  const match = tokens.map(token => '"' + token.replaceAll('"','""') + '"*').join(' AND ');
+  return tokens.map(token => '%' + token.replaceAll('_','\\_') + '%');
+}
+/** One `expression ILIKE ?` per pattern, ANDed: every word must occur, and each clause can use the trigram index on the expression. */
+export const searchClauses = (expression: string, patterns: string[]) => patterns.map(() => `${expression} ILIKE ?`).join(' AND ');
+export const SEARCH_TEXT = `(title || ' ' || body)`;
+export async function searchBusinessRows(db: DB, organizationId: string, query: string, options: { limit?: number; types?: string[] } = {}): Promise<SearchHit[]> {
+  const patterns = searchPatterns(query);
+  if (!patterns.length) return [];
   // Authorization by department is applied by the caller before returning any text/counts.
-  return prep(db, `SELECT s.entity_type,s.entity_id,s.title,bm25(business_search) AS score
-    FROM business_search JOIN search_records s ON s.rowid=business_search.rowid
-    WHERE business_search MATCH ? AND s.organization_id = ? ORDER BY score,s.entity_type,s.entity_id`).all(match,organizationId) as SearchHit[];
+  const params: unknown[] = [organizationId, ...patterns];
+  let typeClause = '';
+  if (options.types?.length) { typeClause = ' AND entity_type = ANY(?)'; params.push(options.types); }
+  if (options.limit) params.push(options.limit);
+  return db.all<SearchHit>(`SELECT entity_type, entity_id, title FROM search_records
+    WHERE organization_id = ? AND ${searchClauses(SEARCH_TEXT, patterns)}${typeClause} ORDER BY entity_type, entity_id${options.limit ? ' LIMIT ?' : ''}`, ...params);
 }

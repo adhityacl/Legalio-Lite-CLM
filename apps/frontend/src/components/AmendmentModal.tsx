@@ -1,3 +1,5 @@
+import { contractsApi } from '../api/contracts';
+import { errorMessage } from '../api/client';
 import { ModalFrame } from './ui/modal-frame';
 import { AlphabeticalSelect } from './ui/alphabetical-select';
 import { useLanguage } from '../context/LanguageContext';
@@ -18,6 +20,7 @@ import { Alert, AlertContent, AlertDescription, AlertIndicator } from '@legalio/
 import { Fieldset, FieldsetLegend } from '@legalio/ui-components/fieldset';
 import { ToggleGroup, ToggleGroupItem } from '@legalio/ui-components/toggle-group';
 import { Tooltip, TooltipBody, TooltipTrigger } from '@legalio/ui-components/tooltip';
+import { voidHandler } from '@legalio/shared/voidHandler';
 interface AmendmentModalProps {
   initialParent?: Contract | InsertionOrder;
   contracts: Contract[];
@@ -68,22 +71,7 @@ export const AmendmentModal: React.FC<AmendmentModalProps> = ({
     setError(null);
     setParseSuccessMsg(null);
     try {
-      const response = await fetch('/api/contracts/parse', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pdfBase64: fileData })
-      });
-      const contentType = response.headers.get('content-type');
-      let result;
-      if (contentType && contentType.includes('application/json')) {
-        result = await response.json();
-      } else {
-        const text = await response.text();
-        throw new Error(text && text.trim().startsWith('<') ? t('amendments.koneksi_ai_server_timeout_atau_sibuk', 'Koneksi AI Server timeout atau sibuk. Silakan coba kembali beberapa saat lagi.') : (text || t('amendments.gagal_memproses_dokumen', 'Gagal memproses dokumen')));
-      }
-      if (!response.ok) {
-        throw new Error(result.error || t('amendments.failed_to_parse_document', 'Failed to parse document'));
-      }
+      const result = await contractsApi.parse({ pdfBase64: fileData });
       if (result.success && result.data) {
         const parsed = result.data;
         if (parsed.contract_number) setNomorAddendum(parsed.contract_number);
@@ -114,7 +102,7 @@ export const AmendmentModal: React.FC<AmendmentModalProps> = ({
         }
       }
     } catch (err: any) {
-      setError(err.message || t('amendments.gagal_memproses_dokumen_2', 'Gagal memproses dokumen.'));
+      setError(errorMessage(err, t('amendments.koneksi_ai_server_timeout_atau_sibuk', 'Koneksi AI Server timeout atau sibuk. Silakan coba kembali beberapa saat lagi.')));
     } finally {
       setIsParsing(false);
     }
@@ -218,7 +206,7 @@ export const AmendmentModal: React.FC<AmendmentModalProps> = ({
           <DialogCloseIcon aria-label={t('common.close', 'Tutup')} />
         </DialogHeader>
 
-        <form onSubmit={handleSubmit} className="flex flex-col flex-1 overflow-hidden min-h-0">
+        <form onSubmit={voidHandler(handleSubmit)} className="flex flex-col flex-1 overflow-hidden min-h-0">
           <DialogBody className="mt-0 flex flex-1 flex-col gap-g13 overflow-y-auto px-g21 py-g21 text-foreground">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-g13">
               <Field>
@@ -313,7 +301,7 @@ export const AmendmentModal: React.FC<AmendmentModalProps> = ({
               </FileUploadDropzone>
               <FileUploadHiddenInput />
             </FileUpload>
-            {fileData && <Button variant="secondary" onClick={handleParseAmendment} loading={isParsing} className="self-start">{isParsing ? t('amendments.parsing', 'Parsing...') : t('amendments.parse_file', 'Parse File')}</Button>}
+            {fileData && <Button variant="secondary" onClick={voidHandler(handleParseAmendment)} loading={isParsing} className="self-start">{isParsing ? t('amendments.parsing', 'Parsing...') : t('amendments.parse_file', 'Parse File')}</Button>}
 
             {parseSuccessMsg && (
               <Alert status="success" role="status"><AlertIndicator /><AlertContent><AlertDescription>{parseSuccessMsg}</AlertDescription></AlertContent></Alert>
