@@ -1,14 +1,19 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { defineConfig } from 'vite';
 import viteCompression from 'vite-plugin-compression';
+
+// Not __dirname: the backend loads this file with Vite's "runner" config loader
+// (see apps/backend/src/main.ts), which only provides ESM globals.
+const configDir = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig(() => {
   return {
     // Audit workspaces may symlink node_modules. Keep optimizer output local so
     // another Vite server cannot replace an active editor's dependency chunks.
-    cacheDir: path.resolve(__dirname, '.vite'),
+    cacheDir: path.resolve(configDir, '.vite'),
     plugins: [
       react({ exclude: /(?:^|[/\\])(?:node_modules|\.vite)(?:[/\\]|$)/ }),
       tailwindcss(),
@@ -17,7 +22,7 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': configDir,
       },
     },
     optimizeDeps: {

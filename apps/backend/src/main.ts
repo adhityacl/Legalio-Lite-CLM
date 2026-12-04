@@ -103,6 +103,11 @@ async function main() {
     const vite = await createViteServer({
       root: path.join(REPOSITORY_DIR, "apps/frontend"),
       configFile: path.join(REPOSITORY_DIR, "apps/frontend/vite.config.ts"),
+      // The default "bundle" loader writes node_modules/.vite-temp/*.mjs, imports
+      // it and deletes it; `tsx watch` sees that delete as a change and restarts,
+      // which starts Vite again: an endless restart loop. "runner" loads the
+      // config in memory, so there is no temp file to trip the watcher.
+      configLoader: "runner",
       server: { middlewareMode: true },
       appType: "spa",
     });
